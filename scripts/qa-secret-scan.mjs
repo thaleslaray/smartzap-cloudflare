@@ -38,6 +38,14 @@ function sha256(value) {
 }
 
 function containsHistoricalSecret(rule, content, file) {
+  if (rule === "openai-key") {
+    const candidates = content.match(/\bsk-[A-Za-z0-9_-]{20,}\b/g) ?? [];
+    return candidates.some((candidate) => {
+      const isTestFixture = /^(?:tests?|tests-node|e2e)\//.test(file);
+      const explicitlyFake = /(?:test|fake|dummy|example|not[-_]?real)/i.test(candidate);
+      return !(isTestFixture && explicitlyFake);
+    });
+  }
   if (rule === "meta-token") {
     const candidates = content.match(/EAA[A-Za-z0-9]{40,}/g) ?? [];
     return candidates.some(
@@ -53,7 +61,11 @@ function containsHistoricalSecret(rule, content, file) {
   ) ?? [];
   return assignments.some((assignment) => {
     const value = assignment.split(/[:=]/, 2)[1]?.trim().replace(/^['\"]/, "") ?? "";
-    const placeholder = /^(?:replace|example|dummy|your|dev|test|fake|gere|smartzap_install)[-_]/i.test(value);
+    // Exemplos históricos usam frases legíveis separadas por hífen/underscore
+    // (por exemplo "gere-uma-senha-..." e "seu-token-...-somente-leitura").
+    // Elas precisam continuar permitidas sem abrir exceção para chaves opacas.
+    const placeholderWords = /(?:^|[-_./+~])(?:replace|example|dummy|your|seu|dev|test|fake|gere|senha|segura|local|here|aqui|readonly|somente|leitura|smartzap_install)(?:$|[-_./+~])/i;
+    const placeholder = placeholderWords.test(value);
     const codeReference = /^(?:process\.env|qa\.|env\.|runtime\.|settings\.)/i.test(value);
     const testFixture =
       /^(?:db|local|fixture|tok-secret)[-_]/i.test(value) &&

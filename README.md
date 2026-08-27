@@ -166,7 +166,6 @@ Build e testes locais não provam instalação física. A divulgação como one-
 - cleanup sem recurso residual;
 - regressão em Chromium, Firefox, WebKit e seis larguras.
 
-O catálogo de jornadas fica em [`jornada.md`](./jornada.md) e o histórico imutável das execuções em [`Auditoria.md`](./Auditoria.md).
 
 ## Licença
 

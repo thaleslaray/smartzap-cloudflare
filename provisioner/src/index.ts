@@ -226,6 +226,10 @@ function normalizePath(pathname: string): string {
 
 function productPath(pathname: string, basePath: string): string {
   if (!basePath) return pathname;
+  // O portal público encaminha /smartzap/* ao provisionador removendo o
+  // prefixo. Aceitamos tanto a chamada direta quanto a chamada já reescrita.
+  // As rotas continuam restritas pela tabela explícita no handler acima.
+  if (!pathname.startsWith(`${basePath}/`) && pathname !== basePath) return pathname;
   if (!pathname.startsWith(`${basePath}/`)) return "__outside_product__";
   return pathname.slice(basePath.length) || "/";
 }

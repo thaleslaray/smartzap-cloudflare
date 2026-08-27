@@ -17,6 +17,17 @@ export interface InstallResult {
   resumed: boolean;
 }
 
+export function requiresReleaseDeployment(
+  installation: Pick<InstallationRecord, "status" | "release_version"> | null,
+  requestedVersion: string,
+): boolean {
+  return !installation || installation.status !== "complete" || installation.release_version !== requestedVersion;
+}
+
+export function shouldIncludeInitialActorMigrations(workerWasOwned: boolean): boolean {
+  return !workerWasOwned;
+}
+
 export async function planInstallation(input: {
   env: ProvisionerEnv;
   api: CloudflareApi;
@@ -43,7 +54,8 @@ export async function executeInstallation(input: {
   const repository = new InstallationRepository(input.env);
   const api = new CloudflareApi(input.accessToken, input.accountId, input.env.RELEASES);
   let installation = await repository.find(input.accountId, input.prefix);
-  if (installation?.status === "complete") return completedResult(api, installation, true);
+  if (installation && !requiresReleaseDeployment(installation, input.release.version))
+    return completedResult(api, installation, true);
 
   const previousProgress = installation ? parseProgress(installation.progress_json) : [];
   const plan = await buildPlan(api, input.accountId, input.prefix, input.release, previousProgress);
@@ -68,10 +80,30 @@ export async function executeInstallation(input: {
       databaseId,
       secrets: input.secrets,
       assetsJwt,
+      includeMigrations: shouldIncludeInitialActorMigrations(workerWasOwned),
     });
     if (!workerWasOwned) await record(repository, installation.id, leaseToken, { kind: "worker", name: plan.names.worker }, createdThisAttempt);
 
+    // O primeiro deploy registra as classes de Workflow no script. Só depois
+    // disso a API aceita criar/atualizar as definições que apontam para elas.
+    // Refaça o deploy após o upsert para que a versão ativa seja gravada com
+    // bindings resolvidos para os Workflows definitivos. Sem esta segunda
+    // publicação, a Cloudflare pode listar os recursos no painel, mas
+    // env.SETUP_WF.create() não cria nenhuma instância.
     await ensureWorkflows(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    // O JWT de conclusão retornado pela sessão de upload de assets é de uso
+    // único. O segundo deploy precisa abrir outra sessão, mesmo quando todos
+    // os blobs já existem e a Cloudflare devolve zero buckets para upload.
+    const reboundAssetsJwt = await api.uploadAssets(plan.names.worker, input.manifestUrl, input.release.assets);
+    await api.uploadAndDeployWorker({
+      names: plan.names,
+      release: input.release,
+      manifestUrl: input.manifestUrl,
+      databaseId,
+      secrets: input.secrets,
+      assetsJwt: reboundAssetsJwt,
+      includeMigrations: false,
+    });
     await configureConsumers(api, plan, queues);
     await api.configureCron(plan.names.worker);
     await api.queryD1(databaseId, `
@@ -80,8 +112,9 @@ export async function executeInstallation(input: {
       ON CONFLICT(id) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at
     `);
     await api.enableSubdomain(plan.names.worker);
-    await repository.complete(installation.id, leaseToken);
-    return completedResult(api, { ...installation, status: "complete" }, resumed);
+    await api.verifyDeployedSetupWorkflow(plan.names.worker, input.secrets.masterPassword);
+    await repository.complete(installation.id, leaseToken, input.release.version);
+    return completedResult(api, { ...installation, status: "complete", release_version: input.release.version }, resumed);
   } catch (error) {
     const remainingFromAttempt = await api.rollback(createdThisAttempt);
     const remaining = [...previousProgress, ...remainingFromAttempt];

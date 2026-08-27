@@ -153,7 +153,7 @@ describe("MiniApps e formulários", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ok: true, flowsSubscribed: true });
     const subscription = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(subscription[0]).toBe("https://graph.facebook.com/v25.0/123456789/subscriptions");
+    expect(subscription[0]).toBe("https://graph.facebook.com/v26.0/123456789/subscriptions");
     const body = new URLSearchParams(String(subscription[1].body));
     expect(body.get("fields")?.split(",")).toEqual(expect.arrayContaining([
       "messages", "flows", "account_update", "template_category_update",
@@ -431,7 +431,7 @@ describe("MiniApps e formulários", () => {
       RequestInit,
     ];
     expect(createCall[0]).toBe(
-      "https://graph.facebook.com/v25.0/22222/flows",
+      "https://graph.facebook.com/v26.0/22222/flows",
     );
     const body = JSON.parse(String(createCall[1].body));
     expect(body.publish).toBe(false);
@@ -441,7 +441,7 @@ describe("MiniApps e formulários", () => {
         screens: [expect.objectContaining({ id: "SCREEN_A" })],
       }),
     );
-    expect(String(createCall[1].headers)).not.toContain("test-whatsapp-token");
+    expect(String(createCall[1].headers)).not.toContain("test-token");
   });
   it("recusa MiniApp sem tela antes de chamar a Meta", async () => {
     await env.DB.prepare(
@@ -695,7 +695,7 @@ describe("MiniApps e formulários", () => {
     expect(response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("https://graph.facebook.com/v25.0/77110022");
+    expect(url).toBe("https://graph.facebook.com/v26.0/77110022");
     expect(init.method).toBe("DELETE");
     expect(await env.DB.prepare("SELECT id FROM flows WHERE id=?1").bind(id).first()).toBeNull();
   });
@@ -722,8 +722,8 @@ describe("MiniApps e formulários", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const calls = fetchMock.mock.calls as unknown as Array<[string, RequestInit]>;
     expect(calls.map(([url]) => url).sort()).toEqual([
-      "https://graph.facebook.com/v25.0/88110011/deprecate",
-      "https://graph.facebook.com/v25.0/88110022/deprecate",
+      "https://graph.facebook.com/v26.0/88110011/deprecate",
+      "https://graph.facebook.com/v26.0/88110022/deprecate",
     ]);
     expect(calls.every(([, init]) => init.method === "POST")).toBe(true);
     expect(await env.DB.prepare("SELECT id FROM flows WHERE id=?1").bind(id).first()).toBeNull();

@@ -1,5 +1,6 @@
 import type { CreatedResource, InstallationNames, OAuthTokens, ReleaseFile, SmartZapReleaseManifest } from "./types";
 import { sha256 } from "./crypto";
+import { DEFAULT_META_GRAPH_VERSION } from "../../src/config/meta";
 
 const API = "https://api.cloudflare.com/client/v4";
 
@@ -195,11 +196,12 @@ export class CloudflareApi {
     databaseId: string;
     secrets: { masterPassword: string; vaultKey: string };
     assetsJwt?: string;
+    includeMigrations?: boolean;
   }): Promise<void> {
-    const { names, release, manifestUrl, databaseId, secrets, assetsJwt } = input;
+    const { names, release, manifestUrl, databaseId, secrets, assetsJwt, includeMigrations } = input;
     const mainResponse = await this.fetchRelease(new URL(release.main.path, manifestUrl), release.main.sha256);
     const mainBytes = await mainResponse.arrayBuffer();
-    const metadata = buildWorkerMetadata({ names, release, databaseId, secrets, assetsJwt });
+    const metadata = buildWorkerMetadata({ names, release, databaseId, secrets, assetsJwt, includeMigrations });
     const form = new FormData();
     form.set("metadata", JSON.stringify(metadata));
     form.set("index.js", new File([mainBytes], "index.js", { type: "application/javascript+module" }), "index.js");
@@ -230,6 +232,40 @@ export class CloudflareApi {
   async getWorkersSubdomain(): Promise<string | undefined> {
     const result = await this.request<{ subdomain?: string }>(this.account("/workers/subdomain"));
     return result.subdomain;
+  }
+
+  async verifyDeployedSetupWorkflow(worker: string, masterPassword: string): Promise<void> {
+    const subdomain = await this.getWorkersSubdomain();
+    if (!subdomain) throw new Error("A Cloudflare não informou o subdomínio workers.dev da conta");
+    const origin = `https://${worker}.${subdomain}.workers.dev`;
+    let lastStatus = 0;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        const login = await fetch(`${origin}/api/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: masterPassword }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        lastStatus = login.status;
+        const cookie = login.headers.get("set-cookie")?.split(";", 1)[0];
+        if (login.ok && cookie) {
+          const probe = await fetch(`${origin}/api/setup/infrastructure/probe`, {
+            method: "POST",
+            headers: { Cookie: cookie },
+            signal: AbortSignal.timeout(90_000),
+          });
+          lastStatus = probe.status;
+          if (probe.ok) return;
+        }
+      } catch {
+        // A rota workers.dev pode levar alguns segundos para propagar depois
+        // do primeiro deploy. O erro final abaixo continua explícito e sem
+        // incluir senha, cookie ou resposta do provedor.
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(500 * (2 ** attempt), 5_000)));
+    }
+    throw new Error(`Worker publicado, mas o Workflow de diagnóstico não executou (HTTP ${lastStatus || "indisponível"})`);
   }
 
   async rollback(resources: CreatedResource[]): Promise<CreatedResource[]> {
@@ -357,8 +393,9 @@ export function buildWorkerMetadata(input: {
   databaseId: string;
   secrets: { masterPassword: string; vaultKey: string };
   assetsJwt?: string;
+  includeMigrations?: boolean;
 }): Record<string, unknown> {
-  const { names, release, databaseId, secrets, assetsJwt } = input;
+  const { names, release, databaseId, secrets, assetsJwt, includeMigrations = true } = input;
   return {
     main_module: "index.js",
     compatibility_date: release.compatibilityDate,
@@ -366,10 +403,12 @@ export function buildWorkerMetadata(input: {
     annotations: { "workers/message": `SmartZap ${release.version}`, "workers/tag": release.version },
     ...(assetsJwt ? { assets: { jwt: assetsJwt, config: { not_found_handling: "single-page-application", run_worker_first: ["/api/*", "/webhook"] } } } : {}),
     bindings: workerBindings(names, databaseId, secrets, release),
-    migrations: {
-      new_tag: "v1",
-      new_sqlite_classes: ["RealtimeHub", "PhoneThrottle"],
-    },
+    ...(includeMigrations ? {
+      migrations: {
+        new_tag: "v1",
+        new_sqlite_classes: ["RealtimeHub", "PhoneThrottle"],
+      },
+    } : {}),
   };
 }
 
@@ -382,7 +421,7 @@ function workerBindings(
   const vars: Record<string, string> = {
     ENVIRONMENT: "production",
     SETUP_REQUIRED: "true",
-    META_GRAPH_VERSION: "v25.0",
+    META_GRAPH_VERSION: DEFAULT_META_GRAPH_VERSION,
     TURNSTILE_ENABLED: "false",
     AI_ENABLED: "false",
     AI_MODEL: "@cf/openai/gpt-oss-20b",

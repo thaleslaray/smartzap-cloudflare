@@ -1,5 +1,48 @@
 # Changelog
 
+## [1.0.0-rc.55] - 2026-08-27
+
+### Segurança e qualidade
+
+- Corrige o gate público de segredos para distinguir credenciais reais de fixtures explicitamente falsas e placeholders legíveis, mantendo a reprovação fail-closed para qualquer valor plausível.
+- Mantém runtime, schema D1 e comportamento do onboarding idênticos à RC54; esta candidata existe para tornar o pacote público verificável e rastreável antes da homologação física em conta Cloudflare limpa.
+- Regressão integral: 945/945 testes, TypeScript, build sanitizado, provisionador, baseline D1 e varredura dos arquivos e de todo o histórico Git aprovados.
+
+## [1.0.0-rc.45] - 2026-08-14
+
+### Corrigido
+
+- Unifica produção, staging, preview, testes e instalações rápidas na Graph API `v26.0`.
+- Torna o binding imutável da release a autoridade operacional, evitando que um valor histórico do cofre reintroduza v25.
+- Remove a versão Graph do formulário de configuração e passa a exibi-la somente como informação da release instalada.
+- Explica exatamente quais campos Meta são inválidos, sem refletir valores ou segredos.
+
+### Qualidade
+
+- Adiciona gate automatizado que reprova divergência de versão entre código, provisionador e configurações Cloudflare.
+- Mantém o retorno à v25 somente como rollback manual, explícito e auditado.
+
+## [1.0.0-rc.44] - 2026-08-14
+
+- O plano da instalação rápida agora apresenta componentes com nomes compreensíveis e mantém identificadores físicos da Cloudflare recolhidos em “Detalhes técnicos”.
+- Mensagens de plano seguro, retomada e colisão foram reescritas em linguagem operacional para usuários sem conhecimento de infraestrutura.
+
+## [1.0.0-rc.43] - 2026-08-14
+
+### Corrigido
+
+- O diagnóstico de Workflows do `/setup` agora trata o estado inicial
+  `unknown` como transitório em contas Cloudflare recém-inicializadas.
+- A verificação mantém prazo finito e continua reprovando imediatamente apenas
+  estados terminais (`errored` e `terminated`), evitando falso negativo quando
+  a execução real termina como `Completed` segundos depois.
+
+### Segurança
+
+- Rotacionada a chave de assinatura das releases. A chave anterior permanece
+  autorizada somente para validar o histórico até a RC42; forks existentes
+  precisam aceitar a nova âncora de confiança uma única vez.
+
 ## [1.0.0-rc.42] - 2026-08-13
 
 ### Corrigido

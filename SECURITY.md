@@ -33,3 +33,16 @@ npm run release:verify-assets -- v1.2.3 --directory=./release-baixada
 
 A chave privada de assinatura não faz parte do repositório, dos pacotes ou da
 Cloudflare. O Git contém somente a chave pública e a identidade permitida.
+
+## Rotação da chave de releases em 2026-08-14
+
+A partir de `v1.0.0-rc.43`, as releases são assinadas pela chave pública
+`smartzap-release-signing-2026`, fingerprint
+`SHA256:eXAnmq6xMaAnXxs975xvUZY2ISj6BFJDyzGm4rp5/vc`. A chave anterior permanece
+em `release/allowed_signers` apenas para verificar o histórico até a RC42.
+
+Como a chave privada anterior ficou indisponível, não existe assinatura cruzada.
+Instalações novas já confiam na chave de 2026. Forks criados antes da RC43 devem
+revisar esta alteração e atualizar uma única vez `release/allowed_signers` antes
+de aceitar tags novas. Nunca aceite uma chave obtida apenas do pacote que está
+sendo atualizado; confira o fingerprint neste documento e no repositório oficial.

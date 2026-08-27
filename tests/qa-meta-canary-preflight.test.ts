@@ -8,30 +8,30 @@ describe("preflight do canário Meta", () => {
         {
           meta: {
             appWebhookCallbackUrl:
-              "https://smartzap-cf.thales2581.workers.dev/webhook",
+              "https://smartzap.example.workers.dev/webhook",
             webhookCallbackUrl:
-              "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+              "https://smartzap-staging.example.workers.dev/webhook",
             phoneWebhookCallbackUrl:
-              "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+              "https://smartzap-staging.example.workers.dev/webhook",
             effectiveWebhookCallbackUrl:
-              "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+              "https://smartzap-staging.example.workers.dev/webhook",
           },
         },
-        "https://smartzap-cf-staging.thales2581.workers.dev",
+        "https://smartzap-staging.example.workers.dev",
       ),
     ).toEqual({
       expectedCallbackUrl:
-        "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+        "https://smartzap-staging.example.workers.dev/webhook",
       callbackUrl:
-        "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+        "https://smartzap-staging.example.workers.dev/webhook",
       appCallbackUrl:
-        "https://smartzap-cf.thales2581.workers.dev/webhook",
+        "https://smartzap.example.workers.dev/webhook",
       wabaCallbackUrl:
-        "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+        "https://smartzap-staging.example.workers.dev/webhook",
       phoneCallbackUrl:
-        "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+        "https://smartzap-staging.example.workers.dev/webhook",
       effectiveCallbackUrl:
-        "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+        "https://smartzap-staging.example.workers.dev/webhook",
       callbackMatchesStaging: true,
     });
   });
@@ -41,21 +41,21 @@ describe("preflight do canário Meta", () => {
       {
         meta: {
           appWebhookCallbackUrl:
-            "https://smartzap-cf.thales2581.workers.dev/webhook",
+            "https://smartzap.example.workers.dev/webhook",
           webhookCallbackUrl:
-            "https://smartzap-cf.thales2581.workers.dev/webhook",
+            "https://smartzap.example.workers.dev/webhook",
           phoneWebhookCallbackUrl:
-            "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+            "https://smartzap-staging.example.workers.dev/webhook",
           effectiveWebhookCallbackUrl:
-            "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+            "https://smartzap-staging.example.workers.dev/webhook",
         },
       },
-      "https://smartzap-cf-staging.thales2581.workers.dev/",
+      "https://smartzap-staging.example.workers.dev/",
     );
 
     expect(result.callbackMatchesStaging).toBe(false);
     expect(result.callbackUrl).toBe(
-      "https://smartzap-cf-staging.thales2581.workers.dev/webhook",
+      "https://smartzap-staging.example.workers.dev/webhook",
     );
   });
 });
