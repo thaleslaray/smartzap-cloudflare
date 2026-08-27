@@ -26,7 +26,7 @@ function setupFixture(overrides: Record<string, unknown> = {}) {
       workersAi: true, aiSearch: false, cron: true,
     },
     vault: { configured: true, rotationReady: false, rotationStatus: "idle", rotationUpdatedAt: null, metaStored: false },
-    meta: { configured: false, appId: null, phoneId: null, wabaId: null, callbackUrl: null, graphVersion: "v25.0" },
+    meta: { configured: false, appId: null, phoneId: null, wabaId: null, callbackUrl: null, graphVersion: "v26.0" },
     templates: { approved: 0 },
     checks: {},
     installation: { status: "configuring", last_step: "infrastructure", last_error: null, revision: 1 },
@@ -87,6 +87,8 @@ test("assistente falha fechado e não expõe os segredos cadastrados", async ({ 
   // aquecer o cache do React Query, especialmente no WebKit.
   await login(page);
   await expect(page.getByRole("heading", { name: "Configuração inicial" })).toBeVisible();
+  await expect(page.getByText("Graph API v26.0", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Versão Graph")).toHaveCount(0);
   await expect(page.getByText("1 recurso(s) precisa(m) de atenção.")).toBeVisible();
   await expect(page.getByText("Agendamento automático")).toBeVisible();
   await expect(page.getByRole("button", { name: "Configurar webhook" })).toBeDisabled();
@@ -116,7 +118,7 @@ test("instalação obrigatória redireciona o produto para o setup", async ({ pa
       complete: false,
       infrastructure: {},
       vault: { configured: true, rotationReady: false, rotationStatus: "idle", metaStored: false },
-      meta: { configured: false, appId: null, phoneId: null, wabaId: null, callbackUrl: null, graphVersion: "v25.0" },
+      meta: { configured: false, appId: null, phoneId: null, wabaId: null, callbackUrl: null, graphVersion: "v26.0" },
       templates: { approved: 0 },
       checks: {},
       installation: { status: "configuring", last_step: "infrastructure", last_error: null, revision: 1 },
@@ -144,7 +146,7 @@ test("assistente acompanha automaticamente a conclusão recebida pela Queue", as
         workersAi: true, aiSearch: true, cron: true,
       },
       vault: { configured: true, rotationReady: false, rotationStatus: "idle", metaStored: true },
-      meta: { configured: true, appId: "123", phoneId: "456", wabaId: "789", callbackUrl: "https://example.com/webhook", graphVersion: "v25.0" },
+      meta: { configured: true, appId: "123", phoneId: "456", wabaId: "789", callbackUrl: "https://example.com/webhook", graphVersion: "v26.0" },
       templates: { approved: 1 },
       checks: {
         meta_credentials: { status: "passed", detail: "ok", checked_at: "2026-08-09" },
@@ -200,7 +202,7 @@ test("Meta recusada mostra causa e campos que devem ser revisados", async ({ pag
   await login(page);
   await expect(page.getByRole("heading", { name: "A instalação parou nesta etapa" })).toBeVisible();
   await expect(page.getByText("Não foi possível conectar à Meta")).toBeVisible();
-  await expect(page.getByText(/Confira o token, o App ID, a WABA e o Phone Number ID/)).toBeVisible();
+  await expect(page.getByText(/Token expirado ou sem permissão para esta WABA/).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Revisar esta etapa" })).toBeVisible();
 });
 

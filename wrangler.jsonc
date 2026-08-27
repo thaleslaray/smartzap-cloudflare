@@ -17,7 +17,7 @@
   "vars": {
     "ENVIRONMENT": "production",
     "SETUP_REQUIRED": "true",
-    "META_GRAPH_VERSION": "v25.0",
+    "META_GRAPH_VERSION": "v26.0",
     "TURNSTILE_ENABLED": "false",
     "AI_ENABLED": "false",
     "AI_MODEL": "@cf/openai/gpt-oss-20b",

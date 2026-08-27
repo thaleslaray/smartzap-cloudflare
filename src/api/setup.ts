@@ -23,6 +23,7 @@ import {
   MetaFlowApiError,
 } from "../whatsapp/flows";
 import { reconcileSetupMessageDelivery } from "../setup/delivery";
+import { DEFAULT_META_GRAPH_VERSION, resolveMetaGraphVersion } from "../config/meta";
 
 const MetaSetupSchema = z.object({
   token: z.string().min(20).max(4096),
@@ -31,8 +32,25 @@ const MetaSetupSchema = z.object({
   verifyToken: z.string().min(16).max(512),
   phoneId: z.string().regex(/^\d{5,32}$/),
   wabaId: z.string().regex(/^\d{5,32}$/),
-  graphVersion: z.string().regex(/^v\d+\.\d+$/).default("v25.0"),
 });
+
+const META_FIELD_LABELS: Record<string, string> = {
+  token: "Token permanente (mínimo de 20 caracteres)",
+  appId: "App ID (somente números)",
+  appSecret: "App Secret (mínimo de 8 caracteres)",
+  verifyToken: "Verify Token (mínimo de 16 caracteres)",
+  phoneId: "Phone Number ID (somente números)",
+  wabaId: "WABA ID (somente números)",
+};
+
+export function describeMetaSetupValidation(error: z.ZodError): string {
+  const fields = [...new Set(error.issues
+    .map((issue) => META_FIELD_LABELS[String(issue.path[0] ?? "")])
+    .filter((label): label is string => Boolean(label)))];
+  return fields.length > 0
+    ? `Revise: ${fields.join(", ")}.`
+    : "Revise os dados da Meta e tente novamente.";
+}
 
 const TestMessageSchema = z.object({
   phone: z.string().min(8).max(32),
@@ -87,6 +105,10 @@ export function workflowProbeStatusOk(result: { status: string; output?: unknown
   return result.output === undefined || workflowProbeOutputOk(result.output);
 }
 
+export function workflowProbeStatusIsTerminalFailure(status: string): boolean {
+  return status === "errored" || status === "terminated";
+}
+
 async function probeWorkflow(workflow: Workflow<{ probe: string }>): Promise<boolean> {
   try {
     const instance = await workflow.create({
@@ -97,7 +119,10 @@ async function probeWorkflow(workflow: Workflow<{ probe: string }>): Promise<boo
     for (let attempt = 0; attempt < 18; attempt++) {
       const result = await instance.status();
       if (result.status === "complete") return workflowProbeStatusOk(result);
-      if (["errored", "terminated", "unknown"].includes(result.status)) return false;
+      // A primeira leitura pode ser `unknown` enquanto uma conta recém-criada
+      // materializa a instância. Continue consultando até conclusão, falha
+      // terminal ou esgotamento do prazo finito.
+      if (workflowProbeStatusIsTerminalFailure(result.status)) return false;
       await scheduler.wait(Math.min(250 * (2 ** attempt), 4_000));
     }
     return false;
@@ -210,7 +235,8 @@ async function setupState(env: Env) {
       phoneId: credentials?.phoneId ?? null,
       wabaId: credentials?.wabaId ?? null,
       callbackUrl: meta?.callbackUrl ?? null,
-      graphVersion: meta?.graphVersion ?? env.META_GRAPH_VERSION ?? "v25.0",
+      graphVersion: credentials?.graphVersion
+        ?? resolveMetaGraphVersion(env.META_GRAPH_VERSION || DEFAULT_META_GRAPH_VERSION),
     },
     templates: { approved },
     checks: status,
@@ -262,7 +288,7 @@ export const setupRoutes = new Hono<{ Bindings: Env }>()
     if (!raw.ok) return c.json({ error: raw.error }, raw.status);
     const parsed = MetaSetupSchema.safeParse(raw.value);
     if (!parsed.success)
-      return c.json({ error: "dados da Meta inválidos; confira IDs, token e segredos" }, 400);
+      return c.json({ error: describeMetaSetupValidation(parsed.error) }, 400);
     const callbackUrl = `${new URL(c.req.url).origin}/webhook`;
     if (new URL(callbackUrl).protocol !== "https:" && c.env.ENVIRONMENT === "production")
       return c.json({ error: "o webhook de produção precisa usar HTTPS" }, 400);
@@ -272,7 +298,7 @@ export const setupRoutes = new Hono<{ Bindings: Env }>()
       appSecret: parsed.data.appSecret,
       verifyToken: parsed.data.verifyToken,
       callbackUrl,
-      graphVersion: parsed.data.graphVersion,
+      graphVersion: resolveMetaGraphVersion(c.env.META_GRAPH_VERSION || DEFAULT_META_GRAPH_VERSION),
     };
     try {
       await writeVaultJsonWhenIdle(c.env.DB, c.env.SMARTZAP_VAULT_KEY, META_VAULT_RECORD, meta);
@@ -456,11 +482,13 @@ export const setupRoutes = new Hono<{ Bindings: Env }>()
     if (!phone) return c.json({ error: "telefone de teste inválido" }, 400);
     const credentials = await getCredentials(c.env).catch(() => null);
     if (!credentials) return c.json({ error: "Meta ainda não está configurada" }, 409);
-    const callbackId = crypto.randomUUID();
+    // O gate do setup reconcilia os callbacks pelo wamid devolvido pela Meta.
+    // Não envie biz_opaque_callback_data aqui: esse campo é opcional e alguns
+    // templates oficiais (incluindo hello_world) podem ser recusados com o
+    // erro opaco 135000 quando ele acompanha o payload mínimo.
     const result = await whatsappClient(credentials).sendTemplate(
       phone.replace(/^\+/, ""),
       { name: parsed.data.templateName, language: parsed.data.language },
-      callbackId,
     );
     if (!result.ok) {
       await Promise.all([

@@ -27,7 +27,7 @@ export default defineConfig({
           TURNSTILE_SECRET: '',
           TURNSTILE_SITE_KEY: '',
           ENVIRONMENT: 'test',
-          META_GRAPH_VERSION: 'v25.0',
+          META_GRAPH_VERSION: 'v26.0',
           META_APP_ID: '123456789',
           META_EXPECTED_PHONE_ID: '11111',
           META_EXPECTED_WABA_ID: '22222',

@@ -55,14 +55,15 @@ export class InstallationRepository {
     await this.event(id, "info", "RESOURCE_READY", `${resource.kind}:${resource.name}`);
   }
 
-  async complete(id: string, leaseToken: string): Promise<void> {
+  async complete(id: string, leaseToken: string, releaseVersion: string): Promise<void> {
     const result = await this.env.PROVISIONER_DB.prepare(`
       UPDATE provisioner_installations
-      SET status = 'complete', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+      SET status = 'complete', release_version = ?, lease_token = NULL, lease_expires_at = NULL,
+          updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND lease_token = ?
-    `).bind(id, leaseToken).run();
+    `).bind(releaseVersion, id, leaseToken).run();
     if (changes(result) !== 1) throw new Error("A posse segura da instalação expirou antes da conclusão");
-    await this.event(id, "info", "INSTALL_COMPLETE", "Provisionamento concluído");
+    await this.event(id, "info", "INSTALL_COMPLETE", `Provisionamento ${releaseVersion} concluído`);
   }
 
   async fail(id: string, leaseToken: string, error: unknown, rolledBack: boolean, remaining: CreatedResource[]): Promise<void> {

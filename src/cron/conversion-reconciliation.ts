@@ -3,6 +3,7 @@ import { settingsDb } from "../db/settings";
 import { redactOperationalDetail } from "../domain/redaction";
 import { fetchMetaAdInsights } from "../whatsapp/meta-ads-insights";
 import { getCredentials } from "../whatsapp/credentials";
+import { resolveMetaGraphVersion } from "../config/meta";
 
 const DEFAULT_LOOKBACK_DAYS = 90;
 const CRON_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -12,7 +13,11 @@ function utcDay(epochMs: number) {
 }
 
 function safeGraphVersion(value: string | undefined) {
-  return value && /^v\d+\.\d+$/.test(value) ? value : "v25.0";
+  try {
+    return resolveMetaGraphVersion(value);
+  } catch {
+    return resolveMetaGraphVersion();
+  }
 }
 
 function safeAdAccountId(value: string | undefined) {

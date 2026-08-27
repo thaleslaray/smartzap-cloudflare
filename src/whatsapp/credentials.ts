@@ -34,7 +34,12 @@ export async function getMetaSecrets(env: Env): Promise<MetaSecrets | null> {
   for (const key of candidateKeys) {
     try {
       const stored = await readVaultJson<Partial<MetaSecrets>>(env.DB, key, META_VAULT_RECORD)
-      if (validMetaSecrets(stored)) return stored
+      if (validMetaSecrets(stored)) return {
+        ...stored,
+        // O binding da release é a autoridade operacional. Isso permite
+        // promover v26 e também ensaiar rollback sem regravar o cofre.
+        graphVersion: env.META_GRAPH_VERSION || stored.graphVersion || DEFAULT_GRAPH_VERSION,
+      }
     } catch {
       // Durante a janela de rotação, uma das duas chaves necessariamente falhará.
     }

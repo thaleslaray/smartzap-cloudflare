@@ -2,13 +2,33 @@ import { SELF, env } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleWebhookBatch } from "../src/queue/webhook-consumer";
 import type { MetaWebhookEvent } from "../src/api/webhook";
-import { workflowProbeOutputOk, workflowProbeStatusOk } from "../src/api/setup";
+import {
+  describeMetaSetupValidation,
+  workflowProbeOutputOk,
+  workflowProbeStatusIsTerminalFailure,
+  workflowProbeStatusOk,
+} from "../src/api/setup";
+import { z } from "zod";
 
 const AUTH = { "x-api-key": "dev-api-key", "content-type": "application/json" };
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("instalação SmartZap", () => {
+  it("explica exatamente quais campos Meta são inválidos sem expor valores", () => {
+    const schema = z.object({
+      token: z.string().min(20),
+      appId: z.string().regex(/^\d{5,32}$/),
+    });
+    const parsed = schema.safeParse({ token: "curto", appId: "abc" });
+    expect(parsed.success).toBe(false);
+    if (parsed.success) throw new Error("fixture inválida");
+    expect(describeMetaSetupValidation(parsed.error)).toBe(
+      "Revise: Token permanente (mínimo de 20 caracteres), App ID (somente números).",
+    );
+    expect(describeMetaSetupValidation(parsed.error)).not.toContain("curto");
+  });
+
   it("aceita a saída JSON serializada devolvida pelo Workflow da Cloudflare", () => {
     expect(workflowProbeOutputOk('{"ok":true,"checkedAt":"2026-08-11T00:00:00Z"}')).toBe(true);
     expect(workflowProbeOutputOk({ ok: true })).toBe(true);
@@ -20,6 +40,14 @@ describe("instalação SmartZap", () => {
     expect(workflowProbeStatusOk({ status: "complete", output: { ok: true } })).toBe(true);
     expect(workflowProbeStatusOk({ status: "complete", output: { ok: false } })).toBe(false);
     expect(workflowProbeStatusOk({ status: "running" })).toBe(false);
+  });
+
+  it("trata unknown como transitório e encerra somente em falha terminal", () => {
+    expect(workflowProbeStatusIsTerminalFailure("unknown")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("queued")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("running")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("errored")).toBe(true);
+    expect(workflowProbeStatusIsTerminalFailure("terminated")).toBe(true);
   });
 
   it("executa um Workflow de diagnóstico antes de liberar a infraestrutura", async () => {
@@ -71,7 +99,6 @@ describe("instalação SmartZap", () => {
         verifyToken,
         phoneId: "111111111",
         wabaId: "222222222",
-        graphVersion: "v25.0",
       }),
     });
     expect(response.status).toBe(200);
@@ -83,8 +110,9 @@ describe("instalação SmartZap", () => {
     expect(row?.ciphertext).not.toContain(appSecret);
     expect(row?.ciphertext).not.toContain(verifyToken);
     const state = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH })
-      .then((result) => result.json() as Promise<{ installation: { last_step: string } }>);
+      .then((result) => result.json() as Promise<{ installation: { last_step: string }; meta: { graphVersion: string } }>);
     expect(state.installation.last_step).toBe("meta");
+    expect(state.meta.graphVersion).toBe("v26.0");
   });
 
   it("configura app, WABA e número usando o Verify Token guardado no cofre", async () => {
@@ -189,6 +217,46 @@ describe("instalação SmartZap", () => {
     const response = await SELF.fetch("https://x.com/api/setup/complete", { method: "POST", headers: AUTH });
     expect(response.status).toBe(409);
     expect((await response.json() as { error: string }).error).toContain("núcleo ainda não está verde");
+  });
+
+  it("envia o canário do setup com payload mínimo e sem identificador opaco opcional", async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(payload).toEqual({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: "5511999999999",
+        type: "template",
+        template: { name: "hello_world", language: { code: "en_US" } },
+      });
+      expect(payload).not.toHaveProperty("biz_opaque_callback_data");
+      return Response.json({
+        contacts: [{ wa_id: "5511999999999" }],
+        messages: [{ id: "wamid.setup-minimal" }],
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await SELF.fetch("https://x.com/api/setup/test-message", {
+      method: "POST",
+      headers: AUTH,
+      body: JSON.stringify({
+        phone: "+5511999999999",
+        templateName: "hello_world",
+        language: "en_US",
+        authorized: true,
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ok: true,
+      status: "sent",
+      recipient: "…9999",
+    });
+    expect((await env.DB.prepare(
+      "SELECT value FROM settings WHERE key='setup_test_message_id'",
+    ).first<{ value: string }>())?.value).toBe("wamid.setup-minimal");
   });
 
   it("exige sent, delivered e read mesmo quando os callbacks chegam fora de ordem", async () => {

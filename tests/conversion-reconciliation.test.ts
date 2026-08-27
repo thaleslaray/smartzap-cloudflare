@@ -5,7 +5,8 @@ import { conversionReconciliationDb } from "../src/db/conversion-reconciliation"
 import { conversionsDb } from "../src/db/conversions";
 import { settingsDb } from "../src/db/settings";
 
-const NOW = Date.parse("2026-08-09T12:00:00Z");
+const NOW = Date.now();
+const INSIGHTS_DAY = new Date(NOW - 86_400_000).toISOString().slice(0, 10);
 const AD_ID = "120252848215610683";
 
 function insightsResponse() {
@@ -17,8 +18,8 @@ function insightsResponse() {
     adset_name: "CTWA controlado",
     ad_id: AD_ID,
     ad_name: "SmartZap — Criativo teste",
-    date_start: "2026-08-08",
-    date_stop: "2026-08-08",
+    date_start: INSIGHTS_DAY,
+    date_stop: INSIGHTS_DAY,
     spend: "10.73",
     impressions: "179",
     reach: "160",

@@ -40,7 +40,7 @@ type SetupStatus = {
   complete: boolean;
 };
 
-const emptyMeta = { token: "", appId: "", appSecret: "", verifyToken: "", phoneId: "", wabaId: "", graphVersion: "v25.0" };
+const emptyMeta = { token: "", appId: "", appSecret: "", verifyToken: "", phoneId: "", wabaId: "" };
 
 const requiredInfrastructure = [
   { key: "database", label: "Banco de dados D1", help: "Guarda contatos, campanhas e configurações." },
@@ -272,7 +272,12 @@ export default function Setup() {
               <input className={`${inputClass} mt-2`} type={type} value={meta[key]} autoComplete="off" required onChange={(event) => setMeta((current) => ({ ...current, [key]: event.target.value }))} />
             </label>
           ))}
-          <label className="text-sm text-zinc-400">Versão Graph<input className={`${inputClass} mt-2`} value={meta.graphVersion} onChange={(event) => setMeta((current) => ({ ...current, graphVersion: event.target.value }))} /></label>
+          <div className="rounded-xl border border-white/10 bg-white/[0.025] px-4 py-3 text-sm text-zinc-400">
+            <p className="font-medium text-zinc-200">Graph API {data.meta.graphVersion}</p>
+            <p className="mt-1 text-xs leading-relaxed text-zinc-500">
+              Definida pela versão instalada do SmartZap. O rollback exige uma mudança auditada do Worker.
+            </p>
+          </div>
           <div className="flex flex-wrap items-end gap-3">
             <Button loading={saveMeta.isPending} disabled={!data.vault.configured} type="submit">Salvar com segurança</Button>
             <Button loading={configureWebhook.isPending} disabled={!data.vault.metaStored} type="button" variant="secondary" onClick={() => configureWebhook.mutate()}>Configurar webhook</Button>
@@ -281,7 +286,7 @@ export default function Setup() {
         </form>
         {metaProblem && (
           <InlineNotice title="Não foi possível conectar à Meta" tone="error">
-            {metaProblem} Confira o token, o App ID, a WABA e o Phone Number ID e tente novamente.
+            {metaProblem}
           </InlineNotice>
         )}
         {metaCheck?.status === "pending" && (
