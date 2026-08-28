@@ -41,6 +41,8 @@ export default defineConfig({
           AI_ENABLED: 'false',
           AI_MODEL: '@cf/openai/gpt-oss-20b',
           AI_GATEWAY_ID: 'default',
+          CLOUDFLARE_ACCOUNT_ID: 'test-account-id',
+          AI_GATEWAY_API_TOKEN: 'test-gateway-token',
           AI_PROVIDER_TIMEOUT_MS: '20000',
           AI_MAX_DRAFTS_PER_CONVERSATION_HOUR: '20',
           AI_MAX_DRAFTS_PER_DAY: '200',

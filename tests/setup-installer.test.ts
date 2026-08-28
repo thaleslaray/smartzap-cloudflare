@@ -2,7 +2,11 @@ import { SELF, env } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleWebhookBatch } from "../src/queue/webhook-consumer";
 import type { MetaWebhookEvent } from "../src/api/webhook";
-import { workflowProbeOutputOk, workflowProbeStatusOk } from "../src/api/setup";
+import {
+  workflowProbeOutputOk,
+  workflowProbeStatusIsTerminalFailure,
+  workflowProbeStatusOk,
+} from "../src/api/setup";
 
 const AUTH = { "x-api-key": "dev-api-key", "content-type": "application/json" };
 
@@ -20,6 +24,14 @@ describe("instalação SmartZap", () => {
     expect(workflowProbeStatusOk({ status: "complete", output: { ok: true } })).toBe(true);
     expect(workflowProbeStatusOk({ status: "complete", output: { ok: false } })).toBe(false);
     expect(workflowProbeStatusOk({ status: "running" })).toBe(false);
+  });
+
+  it("trata unknown como transitório e encerra somente em falha terminal", () => {
+    expect(workflowProbeStatusIsTerminalFailure("unknown")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("queued")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("running")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("errored")).toBe(true);
+    expect(workflowProbeStatusIsTerminalFailure("terminated")).toBe(true);
   });
 
   it("executa um Workflow de diagnóstico antes de liberar a infraestrutura", async () => {
@@ -85,6 +97,24 @@ describe("instalação SmartZap", () => {
     const state = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH })
       .then((result) => result.json() as Promise<{ installation: { last_step: string } }>);
     expect(state.installation.last_step).toBe("meta");
+  });
+
+  it("aceita Verify Token existente com menos de 16 caracteres", async () => {
+    const response = await SELF.fetch("https://x.com/api/setup/meta", {
+      method: "PUT",
+      headers: AUTH,
+      body: JSON.stringify({
+        token: `EA-test-${crypto.randomUUID()}-long-token`,
+        appId: "123456789",
+        appSecret: `secret-${crypto.randomUUID()}`,
+        verifyToken: "verify-123",
+        phoneId: "111111111",
+        wabaId: "222222222",
+        graphVersion: "v26.0",
+      }),
+    });
+
+    expect(response.status).toBe(200);
   });
 
   it("configura app, WABA e número usando o Verify Token guardado no cofre", async () => {
@@ -272,15 +302,16 @@ describe("instalação SmartZap", () => {
     ]);
   });
 
-  it("não mantém a liberação quando um gate operacional deixa de estar verde", async () => {
+  it("mantém a instalação concluída e sinaliza separadamente uma degradação operacional", async () => {
     await env.DB.prepare(
       `INSERT INTO settings(key,value,updated_at) VALUES('setup_complete','true',datetime('now'))
        ON CONFLICT(key) DO UPDATE SET value='true',updated_at=excluded.updated_at`,
     ).run();
     const state = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH })
-      .then((result) => result.json() as Promise<{ complete: boolean; infrastructure: { cron: boolean } }>);
+      .then((result) => result.json() as Promise<{ complete: boolean; healthy: boolean; infrastructure: { cron: boolean } }>);
     expect(state.infrastructure.cron).toBe(false);
-    expect(state.complete).toBe(false);
+    expect(state.complete).toBe(true);
+    expect(state.healthy).toBe(false);
     await env.DB.prepare("UPDATE settings SET value='false' WHERE key='setup_complete'").run();
   });
 

@@ -20,7 +20,19 @@ interface SmartZapEnv {
   THROTTLE: DurableObjectNamespace<import("./do/PhoneThrottle").PhoneThrottle>;
   LOGIN_LIMITER: RateLimit;
   AI: Ai;
+  /** Hub compartilhado instalado na mesma conta Cloudflare. */
+  EA_CODEX_HUB?: Fetcher;
+  EA_CODEX_CONSUMER_ID?: string;
+  EA_CODEX_CONSUMER_TOKEN?: string;
+  EA_CODEX_INSTALLATION_ID?: string;
+  EA_CODEX_WORKER_NAME?: string;
   AI_SEARCH: unknown;
+  /** Instância blue/green ativa do AI Search. */
+  AI_SEARCH_INSTANCE_ID?: string;
+  /** Modelo de embedding esperado para a instância ativa. */
+  AI_SEARCH_EMBEDDING_MODEL?: string;
+  /** Emergência: permite leitura do índice anterior e bloqueia toda mutação. */
+  AI_SEARCH_ROLLBACK_MODE?: string;
   ENVIRONMENT: string;
   META_GRAPH_VERSION: string;
   /** Identidade imutável da release instalada, exibida no diagnóstico e no setup. */
@@ -49,8 +61,11 @@ interface SmartZapEnv {
   CAPI_QUEUE_NAME?: string;
   TURNSTILE_ENABLED: string;
   AI_ENABLED: string;
-  AI_MODEL: string;
+  /** Compatibilidade exclusiva da suíte legada; o runtime usa o catálogo OpenAI homologado. */
+  AI_MODEL?: string;
   AI_GATEWAY_ID: string;
+  /** Token Cloudflare account-scoped usado pelo AI Gateway. */
+  AI_GATEWAY_API_TOKEN?: string;
   AI_PROVIDER_TIMEOUT_MS?: string;
   AI_MAX_DRAFTS_PER_CONVERSATION_HOUR: string;
   AI_MAX_DRAFTS_PER_DAY: string;

@@ -162,6 +162,81 @@ describe("MiniApps e formulários", () => {
     ]));
     expect(String(subscription[1].headers)).not.toContain("dev-meta-secret");
   });
+
+  it("restaura os overrides da WABA e do número usando a URL configurada do ambiente", async () => {
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO settings(key,value)VALUES('whatsapp_phone_id','11111') ON CONFLICT(key) DO UPDATE SET value='11111'",
+      ),
+      env.DB.prepare(
+        "INSERT INTO settings(key,value)VALUES('whatsapp_waba_id','22222') ON CONFLICT(key) DO UPDATE SET value='22222'",
+      ),
+    ]);
+    const replies = [
+      { success: true },
+      { success: true },
+      {
+        id: "11111",
+        status: "CONNECTED",
+        platform_type: "CLOUD_API",
+        account_mode: "LIVE",
+        quality_rating: "GREEN",
+        throughput: { level: "STANDARD" },
+        code_verification_status: "VERIFIED",
+        whatsapp_business_manager_messaging_limit: "TIER_100K",
+        webhook_configuration: {
+          override_callback_uri: "https://worker.example/webhook",
+          application: "123456789",
+        },
+      },
+      { id: "22222" },
+      { data: [{ id: "11111" }] },
+      { data: [{ whatsapp_business_api_data: { id: "123456789" } }] },
+      {
+        data: {
+          is_valid: true,
+          app_id: "123456789",
+          type: "SYSTEM_USER",
+          scopes: ["whatsapp_business_management", "whatsapp_business_messaging"],
+        },
+      },
+      {
+        data: [{
+          object: "whatsapp_business_account",
+          active: true,
+          callback_url: "https://worker.example/webhook",
+          fields: ["messages", "flows"],
+        }],
+      },
+    ];
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify(replies[fetchMock.mock.calls.length - 1]),
+      { status: 200 },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await SELF.fetch("https://x.com/api/flows/meta/webhook-subscription", {
+      method: "POST",
+      headers: AUTH,
+      body: JSON.stringify({ qaCallbackScope: "overrides" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      callbackUrl: "https://worker.example/webhook",
+      qaCallbackTarget: null,
+      qaCallbackScope: "overrides",
+    });
+    const wabaOverride = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const phoneOverride = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(wabaOverride[0]).toBe(
+      "https://graph.facebook.com/v25.0/22222/subscribed_apps",
+    );
+    expect(phoneOverride[0]).toBe(
+      "https://graph.facebook.com/v25.0/11111",
+    );
+  });
   it("converte IDs locais em Flow JSON válido e mantém a navegação", () => {
     expect(
       buildMetaFlowJson({

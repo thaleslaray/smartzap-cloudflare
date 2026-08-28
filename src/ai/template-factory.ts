@@ -1,4 +1,5 @@
-import { aiConfiguration, aiResponseText, runAiProvider } from './drafts'
+import { aiResponseText, runAiProvider } from './drafts'
+import { selectedAiExecution } from './selected-binding'
 import { positionalVariables, validateMetaTemplateContent } from '../../shared/template-validation'
 
 type GeneratedTemplate={name:string;content:string;category:'MARKETING'|'UTILITY';language:string;variables:Record<string,string>}
@@ -22,8 +23,12 @@ function normalizeTemplateVariables(content:string, variables:Record<string,unkn
  return {content:normalizedContent,variables:normalizedVariables}
 }
 
-export async function generateTemplateFactory(env:Env,input:{content:string;prompt:string;strategy:'marketing'|'utility';quantity:number;language:string}){
- const config=aiConfiguration(env);if(!config.ready)throw new Error('ai_not_configured')
+export async function generateTemplateFactory(
+ env:Env,
+ input:{content:string;prompt:string;strategy:'marketing'|'utility';quantity:number;language:string},
+ resolveExecution:typeof selectedAiExecution=selectedAiExecution,
+){
+ const {ai,config}=await resolveExecution(env);if(!config.ready)throw new Error('ai_not_configured')
  const category=input.strategy==='marketing'?'MARKETING':'UTILITY'
  let strategyPrompt='';try{const row=await env.DB.prepare("SELECT value FROM settings WHERE key='ai_center_config'").first<{value:string}>();const saved=row?.value?JSON.parse(row.value) as Record<string,unknown>:{};const key=input.strategy==='marketing'?'strategyMarketing':'strategyUtility';strategyPrompt=typeof saved[key]==='string'?String(saved[key]).slice(0,12_000):''}catch{/* usa regra segura abaixo */}
  const schema={type:'object',properties:{templates:{type:'array',minItems:input.quantity,maxItems:input.quantity,items:{type:'object',properties:{name:{type:'string'},content:{type:'string'},variables:{type:'object',additionalProperties:{type:'string'}}},required:['name','content','variables'],additionalProperties:false}}},required:['templates'],additionalProperties:false}
@@ -38,7 +43,7 @@ export async function generateTemplateFactory(env:Env,input:{content:string;prom
  for(let attempt=0;attempt<2;attempt+=1){
   const retryMessage=attempt?{role:'system',content:'A saída anterior falhou na validação automática. Refaça do zero e obedeça literalmente ao schema, à quantidade, aos placeholders sequenciais e aos exemplos de todas as variáveis.'}:null
   const request={messages:retryMessage?[...messages,retryMessage]:messages,temperature:attempt ? .15 : .35,max_tokens:Math.min(4096,Math.max(1024,500*input.quantity)),response_format:{type:'json_schema',json_schema:schema}}
-  let response:unknown;try{response=await runAiProvider(env.AI,config,request,'template-factory')}catch{if(attempt===1)throw new Error('provider_error');continue}
+  let response:unknown;try{response=await runAiProvider(ai,config,request,'template-factory')}catch{if(attempt===1)throw new Error('provider_error');continue}
   try{return parse(response)}catch{if(attempt===1)throw new Error('invalid_ai_response')}
  }
  throw new Error('invalid_ai_response')

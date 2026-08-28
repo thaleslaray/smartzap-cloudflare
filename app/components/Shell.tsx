@@ -16,7 +16,6 @@ import {
   Moon,
   Plus,
   Settings,
-  ShieldCheck,
   Sparkles,
   Sun,
   Users,
@@ -24,7 +23,6 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { Logo, focusRing } from "./ui";
-import Onboarding from "./Onboarding";
 
 const NAV = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
@@ -34,7 +32,6 @@ const NAV = [
   { to: "/templates", label: "Templates", icon: FileText },
   { to: "/contacts", label: "Contatos", icon: Users },
   { to: "/settings/ai", label: "IA", icon: Sparkles },
-  { to: "/setup", label: "Configuração inicial", icon: ShieldCheck },
   { to: "/settings", label: "Configurações", icon: Settings },
 ];
 
@@ -61,7 +58,7 @@ const pageTitle = (pathname: string) => {
   return "Dashboard";
 };
 
-export default function Shell() {
+export default function Shell({ setupOnly = false }: { setupOnly?: boolean }) {
   const [menuOpen, setMenuOpen] = useState(false);
   // A direção premium privilegia a navegação persistente no desktop. O menu
   // continua recolhível para quem precisa de mais área de trabalho.
@@ -99,6 +96,7 @@ export default function Shell() {
         "/api/settings/health",
       ),
     retry: false,
+    enabled: !setupOnly,
   });
 
   useEffect(() => {
@@ -168,6 +166,25 @@ export default function Shell() {
       requestAnimationFrame(() => openButton.current?.focus());
     };
   }, [menuOpen]);
+
+  if (setupOnly) {
+    return (
+      <div className="legacy-app min-h-[100dvh] bg-zinc-950 text-[var(--ds-text-primary)]">
+        <header className="border-b border-[var(--ds-border-subtle)] bg-[var(--ds-bg-elevated)]/95 backdrop-blur">
+          <div className="mx-auto flex h-16 w-full max-w-[960px] items-center justify-between px-5 sm:h-20 sm:px-8">
+            <div className="flex items-center gap-3">
+              <Logo size={36} />
+              <span className="text-lg font-bold tracking-tight">SmartZap</span>
+            </div>
+            <span className="text-xs font-medium text-[var(--ds-text-muted)] sm:text-sm">Configuração inicial</span>
+          </div>
+        </header>
+        <main className="px-5 py-8 sm:px-8 sm:py-12">
+          <Outlet />
+        </main>
+      </div>
+    );
+  }
 
   const healthIndicator = (
     <div className="mt-auto flex items-center gap-2 border-t border-border-subtle p-2.5">
@@ -313,16 +330,18 @@ export default function Shell() {
                 <X aria-hidden="true" size={20} />
               </button>
             </div>
-            <NavLink
-              to="/campaigns/new"
-              onClick={() => setMenuOpen(false)}
-              className={`legacy-primary-action mx-2 mb-5 inline-flex h-11 items-center justify-center gap-2 self-start rounded-lg border px-4 text-sm font-semibold ${focusRing}`}
-            >
-              <Plus size={16} aria-hidden="true" />
-              <span>Nova Campanha</span>
-            </NavLink>
+            {!setupOnly && (
+              <NavLink
+                to="/campaigns/new"
+                onClick={() => setMenuOpen(false)}
+                className={`legacy-primary-action mx-2 mb-5 inline-flex h-11 items-center justify-center gap-2 self-start rounded-lg border px-4 text-sm font-semibold ${focusRing}`}
+              >
+                <Plus size={16} aria-hidden="true" />
+                <span>Nova Campanha</span>
+              </NavLink>
+            )}
             {navigation(() => setMenuOpen(false))}
-            {healthIndicator}
+            {!setupOnly && healthIndicator}
           </aside>
         </div>
       )}
@@ -352,7 +371,7 @@ export default function Shell() {
               className="flex-1 space-y-6 overflow-y-auto"
               aria-label="Menu principal"
             >
-              <div>
+              {!setupOnly && <div>
                 <NavLink
                   to="/campaigns/new"
                   className={`legacy-primary-action mx-2 inline-flex h-11 items-center justify-center gap-2 self-start rounded-lg border px-4 text-sm font-semibold ${focusRing}`}
@@ -363,7 +382,7 @@ export default function Shell() {
                   />
                   <span>Nova Campanha</span>
                 </NavLink>
-              </div>
+              </div>}
               <div className="space-y-1 px-2">
                 <p className="mb-2 px-2 text-xs font-semibold uppercase tracking-wider text-[var(--ds-text-muted)]">
                   Menu
@@ -371,7 +390,7 @@ export default function Shell() {
                 {navigation()}
               </div>
             </nav>
-            <div className="mt-auto border-t border-[var(--ds-border-subtle)] pt-4">
+            {!setupOnly && <div className="mt-auto border-t border-[var(--ds-border-subtle)] pt-4">
               <button
                 type="button"
                 onClick={() => navigate("/settings")}
@@ -397,7 +416,7 @@ export default function Shell() {
               <div className="mt-2 text-center font-mono text-[10px] text-[var(--ds-text-muted)]">
                 v1.0.0
               </div>
-            </div>
+            </div>}
           </>
         ) : (
           <>
@@ -413,7 +432,7 @@ export default function Shell() {
               <Logo size={36} />
             </div>
             {navigation(undefined, true)}
-            <div
+            {!setupOnly && <div
               className="mt-auto"
               title={
                 health.data?.readyForPilot
@@ -424,7 +443,7 @@ export default function Shell() {
               <span
                 className={`block h-2 w-2 rounded-full ${health.data?.readyForPilot ? "bg-primary-400" : health.data?.metaConfigured ? "bg-status-skipped" : "bg-status-failed"}`}
               />
-            </div>
+            </div>}
           </>
         )}
       </aside>
@@ -441,9 +460,9 @@ export default function Shell() {
               <span className="mx-2 text-zinc-700">/</span>
               <span className="text-zinc-400">{pageTitle(pathname)}</span>
             </nav>
-            <div className="flex items-center gap-3 text-[var(--ds-text-muted)]">
+            {!setupOnly && <div className="flex items-center gap-3 text-[var(--ds-text-muted)]">
               {topControls()}
-            </div>
+            </div>}
           </header>
         )}
         <main
@@ -464,8 +483,7 @@ export default function Shell() {
           </div>
         </main>
       </div>
-      <Onboarding />
-      {(helpOpen || alertsOpen) && (
+      {!setupOnly && (helpOpen || alertsOpen) && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) { setHelpOpen(false); setAlertsOpen(false); } }}>
           <section role="dialog" aria-modal="true" aria-label={helpOpen ? "Ajuda do SmartZap" : "Alertas operacionais"} className="premium-card w-full max-w-lg rounded-[24px] border border-[var(--ds-border-default)] bg-[var(--ds-bg-elevated)] p-6 shadow-2xl">
             <div className="flex items-start justify-between gap-4"><div><h2 className="text-xl font-semibold">{helpOpen ? "Como começar" : "Alertas operacionais"}</h2><p className="mt-1 text-sm text-[var(--ds-text-secondary)]">{helpOpen ? "Atalhos para configurar e validar a operação." : issueCount ? "Há itens que precisam da sua atenção." : "Nenhuma pendência detectada agora."}</p></div><button type="button" aria-label="Fechar" onClick={() => { setHelpOpen(false); setAlertsOpen(false); }} className={`rounded-md p-2 ${focusRing}`}><X size={18} /></button></div>

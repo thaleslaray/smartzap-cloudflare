@@ -166,6 +166,22 @@ export async function writeVaultJsonWhenIdle(
     throw new Error("o cofre está em rotação; finalize a troca antes de salvar credenciais");
 }
 
+export async function deleteVaultJsonWhenIdle(
+  db: D1Database,
+  name: string,
+): Promise<void> {
+  if (!/^[a-z][a-z0-9_]{2,63}$/.test(name)) throw new Error("nome de registro inválido");
+  const result = await db.prepare(
+    `DELETE FROM secret_vault
+     WHERE name=?1 AND (SELECT status FROM vault_control WHERE id=1)='idle'`,
+  ).bind(name).run();
+  if ((result.meta.changes ?? 0) === 0) {
+    const status = await getVaultRotationStatus(db);
+    if (status !== "idle")
+      throw new Error("o cofre está em rotação; finalize a troca antes de remover credenciais");
+  }
+}
+
 export async function readVaultJson<T>(
   db: D1Database,
   rootKey: string,
