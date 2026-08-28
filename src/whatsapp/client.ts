@@ -2,7 +2,7 @@ import { redactOperationalDetail } from "../domain/redaction";
 import { resolveMetaThroughput, type MetaThroughputLevel } from "../domain/meta-throughput";
 
 const GRAPH_ORIGIN = "https://graph.facebook.com";
-export const DEFAULT_GRAPH_VERSION = "v25.0";
+export const DEFAULT_GRAPH_VERSION = "v26.0";
 const META_TIMEOUT_MS = 15_000;
 const MAX_TEMPLATE_PAGES = 100;
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
@@ -115,6 +115,16 @@ function graphBase(version?: string): string {
 // `details` pode conter telefone/IDs. O operador precisa do diagnóstico, não da PII.
 export function sanitizeMetaDetail(value: unknown): string {
   return redactOperationalDetail(value);
+}
+
+function actionableSendDetail(error: MetaErrorPayload | undefined, status: number): string {
+  const detail = sanitizeMetaDetail(
+    error?.error_data?.details ?? error?.error_user_msg ?? error?.message ?? `HTTP ${status}`,
+  );
+  if (error?.code === 135000 && /^generic user error\.?$/i.test(detail.trim())) {
+    return "A Meta rejeitou os parâmetros deste template (código 135000). Confirme o nome e o idioma exatos ou escolha outro template aprovado; se apenas este template falhar, recrie-o na Meta.";
+  }
+  return detail;
 }
 
 function retryAfterSeconds(res: Response): number | undefined {
@@ -257,9 +267,7 @@ export function whatsappClient(creds: {
     return {
       ok: false,
       code: error?.code ?? (res.status || -1),
-      detail: sanitizeMetaDetail(
-        error?.error_data?.details ?? error?.error_user_msg ?? error?.message ?? `HTTP ${res.status}`,
-      ),
+      detail: actionableSendDetail(error, res.status),
       httpStatus: res.status,
       fbtraceId: error?.fbtrace_id,
       retryAfterSeconds: retryAfterSeconds(res),

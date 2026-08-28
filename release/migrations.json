@@ -4,7 +4,7 @@
   "migrations": [
     {
       "file": "0001_fresh_install.sql",
-      "sha256": "e7065515f6cce1e6a60009e7e563d1708ba791082c02b52a88b9bf14ae202b07",
+      "sha256": "c016a87221de6413071d9c51ea679bd8b214700353a90a04068716809112775d",
       "fromSchema": 0,
       "toSchema": 1,
       "compatibleWithPreviousCode": false,

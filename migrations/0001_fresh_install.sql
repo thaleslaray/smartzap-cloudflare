@@ -1,5 +1,5 @@
 -- SmartZap fresh-install baseline. Generated; do not edit by hand.
--- Source: migrations/0001 through migrations/0051.
+-- Source: migrations/0001_init through migrations/0068_reasoning_effort_low_schema_default.
 PRAGMA foreign_keys = ON;
 CREATE TABLE ai_agent_documents (
   agent_id TEXT NOT NULL REFERENCES ai_agents(id) ON DELETE CASCADE,
@@ -39,6 +39,76 @@ CREATE TABLE ai_drafts (
   reviewed_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE ai_model_capability_homologations (
+  id TEXT PRIMARY KEY,
+  model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  capability TEXT NOT NULL CHECK (capability IN (
+    'TEXT_BASIC', 'GROUNDING', 'JSON_STRICT', 'TOOLS', 'REASONING', 'STREAMING'
+  )),
+  status TEXT NOT NULL CHECK (status IN ('passed', 'failed')),
+  scenarios INTEGER NOT NULL CHECK (scenarios > 0),
+  attempts_per_scenario INTEGER NOT NULL CHECK (attempts_per_scenario > 0),
+  passed_runs INTEGER NOT NULL CHECK (passed_runs >= 0),
+  failed_runs INTEGER NOT NULL CHECK (failed_runs >= 0),
+  contract_fingerprint TEXT NOT NULL,
+  corpus_fingerprint TEXT NOT NULL,
+  prompt_fingerprint TEXT NOT NULL,
+  evidence_fingerprint TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE ai_model_catalog (
+  model_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('workers_ai', 'openai', 'google', 'anthropic')),
+  model_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('candidate', 'available', 'rejected', 'deprecated', 'unavailable')),
+  capabilities_json TEXT NOT NULL,
+  contract_version TEXT NOT NULL,
+  last_homologated_at TEXT,
+  contract_fingerprint TEXT,
+  corpus_fingerprint TEXT,
+  prompt_fingerprint TEXT,
+  rejection_reason TEXT,
+  discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')), catalog_source TEXT NOT NULL DEFAULT 'release_manifest', cost_tier TEXT NOT NULL DEFAULT 'unknown', input_price_per_million_usd REAL, output_price_per_million_usd REAL, lifecycle_checked_at TEXT, planned_deprecation_at TEXT, last_seen_at TEXT, missing_observations INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(provider, model_id)
+);
+CREATE TABLE ai_model_homologations (
+  id TEXT PRIMARY KEY,
+  model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  status TEXT NOT NULL CHECK (status IN ('passed', 'failed')),
+  scenarios INTEGER NOT NULL CHECK (scenarios > 0),
+  attempts_per_scenario INTEGER NOT NULL CHECK (attempts_per_scenario > 0),
+  passed_runs INTEGER NOT NULL CHECK (passed_runs >= 0),
+  failed_runs INTEGER NOT NULL CHECK (failed_runs >= 0),
+  contract_fingerprint TEXT NOT NULL,
+  corpus_fingerprint TEXT NOT NULL,
+  prompt_fingerprint TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE ai_model_lifecycle_events (
+  id TEXT PRIMARY KEY,
+  model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  from_status TEXT,
+  to_status TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  source TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE "ai_model_selection" (
+  scope TEXT PRIMARY KEY CHECK (scope = 'global'),
+  primary_model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  fallback_model_key TEXT REFERENCES ai_model_catalog(model_key),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  reasoning_effort TEXT NOT NULL DEFAULT 'low'
+    CHECK (reasoning_effort IN ('low', 'medium', 'high')),
+  execution_backend TEXT NOT NULL DEFAULT 'codex_hub'
+    CHECK (execution_backend IN ('codex_hub', 'openai_byok')),
+  CHECK (fallback_model_key IS NULL OR fallback_model_key <> primary_model_key)
 );
 CREATE TABLE ai_runs (
   id TEXT PRIMARY KEY,
@@ -515,7 +585,7 @@ CREATE TABLE "knowledge_documents" (
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','indexing','ready','failed','deleted')),
   error_code TEXT CHECK (error_code IS NULL OR length(error_code) <= 64), created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')), deleted_at TEXT
-);
+, ai_search_instance_id TEXT, ai_search_embedding_model TEXT);
 CREATE TABLE lead_form_submissions (
   id TEXT PRIMARY KEY,
   form_id TEXT NOT NULL REFERENCES lead_forms(id) ON DELETE CASCADE,
@@ -795,9 +865,17 @@ CREATE TABLE workflows (
  id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN('draft','published','archived')),nodes_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(nodes_json)),edges_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(edges_json)),version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL DEFAULT(datetime('now')),updated_at TEXT NOT NULL DEFAULT(datetime('now')),published_at TEXT
 );
 CREATE UNIQUE INDEX idx_ai_agents_default ON ai_agents(is_default) WHERE is_default=1;
+CREATE INDEX idx_ai_capability_homologations_model
+ON ai_model_capability_homologations(model_key, capability, completed_at DESC);
 CREATE INDEX idx_ai_drafts_conversation
 ON ai_drafts(conversation_id, created_at DESC, id DESC);
 CREATE INDEX idx_ai_drafts_created ON ai_drafts(created_at);
+CREATE INDEX idx_ai_model_catalog_status
+ON ai_model_catalog(status, provider, display_name);
+CREATE INDEX idx_ai_model_homologations_model
+ON ai_model_homologations(model_key, completed_at DESC);
+CREATE INDEX idx_ai_model_lifecycle_events_model
+ON ai_model_lifecycle_events(model_key, observed_at DESC);
 CREATE INDEX idx_ai_runs_conversation ON ai_runs(conversation_id, created_at DESC);
 CREATE INDEX idx_attendant_tokens_active
   ON attendant_tokens(is_active, created_at DESC);
@@ -892,6 +970,8 @@ CREATE INDEX idx_flows_publish_claim
 ON flows(publish_claimed_at)
 WHERE publish_claim_token IS NOT NULL;
 CREATE INDEX idx_form_submission ON lead_form_submissions(form_id,created_at DESC,id);
+CREATE INDEX idx_knowledge_documents_index_provenance
+  ON knowledge_documents(status, ai_search_instance_id, ai_search_embedding_model);
 CREATE INDEX idx_knowledge_documents_status ON knowledge_documents(status, created_at DESC);
 CREATE UNIQUE INDEX idx_pilot_runs_one_active
 ON pilot_runs(status) WHERE status = 'active';
@@ -936,3 +1016,67 @@ INSERT INTO ai_agents(id,name,description,instructions,active,is_default)
        'Atenda com objetividade, use apenas a base de conhecimento e encaminhe para uma pessoa quando faltar informação.',1,1);
 INSERT INTO vault_control(id,status,active_key_version) VALUES(1,'idle',1);
 INSERT INTO setup_installation(id,status,last_step,revision) VALUES(1,'configuring','infrastructure',1);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('anthropic:anthropic/claude-sonnet-4.5','anthropic','anthropic/claude-sonnet-4.5','Claude Sonnet 4.5 — Anthropic','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('anthropic:anthropic/claude-sonnet-5','anthropic','anthropic/claude-sonnet-5','Claude Sonnet 5 — Anthropic','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('google:google/gemini-3-flash','google','google/gemini-3-flash','Gemini 3 Flash — Google','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('google:google/gemini-3.6-flash','google','google/gemini-3.6-flash','Gemini 3.6 Flash — Google','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.5','openai','openai/gpt-5.5','GPT-5.5 — OpenAI','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'substituido por uma versao mais recente no manifesto do SmartZap','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.6-luna','openai','openai/gpt-5.6-luna','GPT-5.6 Luna — OpenAI','candidate','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'reteste obrigatório após novo congelamento da release de IA','release_manifest','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.6-sol','openai','openai/gpt-5.6-sol','GPT-5.6 Sol — OpenAI','candidate','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'reteste obrigatório após novo congelamento da release de IA','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.6-terra','openai','openai/gpt-5.6-terra','GPT-5.6 Terra — OpenAI','candidate','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'reteste obrigatório após novo congelamento da release de IA','release_manifest','medium',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('workers_ai:@cf/openai/gpt-oss-20b','workers_ai','@cf/openai/gpt-oss-20b','GPT OSS 20B — Workers AI','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','workers_ai_api','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_selection(scope,primary_model_key,fallback_model_key) VALUES ('global','openai:openai/gpt-5.6-sol',NULL);

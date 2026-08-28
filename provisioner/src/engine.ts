@@ -71,7 +71,26 @@ export async function executeInstallation(input: {
     });
     if (!workerWasOwned) await record(repository, installation.id, leaseToken, { kind: "worker", name: plan.names.worker }, createdThisAttempt);
 
+    // O primeiro deploy registra as classes de Workflow no script. Só depois
+    // disso a API aceita criar/atualizar as definições que apontam para elas.
+    // Refaça o deploy após o upsert para que a versão ativa seja gravada com
+    // bindings resolvidos para os Workflows definitivos. Sem esta segunda
+    // publicação, a Cloudflare pode listar os recursos no painel, mas
+    // env.SETUP_WF.create() não cria nenhuma instância.
     await ensureWorkflows(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    // O JWT de conclusão retornado pela sessão de upload de assets é de uso
+    // único. O segundo deploy precisa abrir outra sessão, mesmo quando todos
+    // os blobs já existem e a Cloudflare devolve zero buckets para upload.
+    const reboundAssetsJwt = await api.uploadAssets(plan.names.worker, input.manifestUrl, input.release.assets);
+    await api.uploadAndDeployWorker({
+      names: plan.names,
+      release: input.release,
+      manifestUrl: input.manifestUrl,
+      databaseId,
+      secrets: input.secrets,
+      assetsJwt: reboundAssetsJwt,
+      includeMigrations: false,
+    });
     await configureConsumers(api, plan, queues);
     await api.configureCron(plan.names.worker);
     await api.queryD1(databaseId, `
@@ -80,6 +99,7 @@ export async function executeInstallation(input: {
       ON CONFLICT(id) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at
     `);
     await api.enableSubdomain(plan.names.worker);
+    await api.verifyDeployedSetupWorkflow(plan.names.worker, input.secrets.masterPassword);
     await repository.complete(installation.id, leaseToken);
     return completedResult(api, { ...installation, status: "complete" }, resumed);
   } catch (error) {
@@ -203,6 +223,7 @@ export async function initializeDatabase(api: CloudflareApi, databaseId: string,
         sql: "INSERT INTO smartzap_install_migrations(name,sha256) VALUES (?, ?)",
         params: [release.baseline.name, release.baseline.statementsSha256],
       },
+      ...releaseMetadataStatements(release),
     ]);
   } else {
     const existing = await api.queryD1(
@@ -226,6 +247,38 @@ export async function initializeDatabase(api: CloudflareApi, databaseId: string,
       { sql: "INSERT INTO smartzap_install_migrations (name, sha256) VALUES (?, ?)", params: [migration.name, migration.statementsSha256] },
     ]);
   }
+  if (ledgerExists)
+    await api.batchD1(databaseId, releaseMetadataStatements(release));
+}
+
+function releaseMetadataStatements(release: SmartZapReleaseManifest): Array<{ sql: string; params?: unknown[] }> {
+  return [
+    {
+      sql: `CREATE TABLE IF NOT EXISTS smartzap_release_metadata (
+        id TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        schema_version TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        baseline_sha256 TEXT NOT NULL,
+        installed_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
+    },
+    {
+      sql: `INSERT INTO smartzap_release_metadata
+        (id,version,commit_sha,schema_version,channel,baseline_sha256)
+        VALUES ('current',?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          version=excluded.version,
+          commit_sha=excluded.commit_sha,
+          schema_version=excluded.schema_version,
+          channel=excluded.channel,
+          baseline_sha256=excluded.baseline_sha256,
+          updated_at=datetime('now')`,
+      params: [release.version, release.commitSha, String(release.databaseSchemaVersion), release.channel, release.baseline.sha256],
+    },
+  ];
 }
 
 function extractFirstNumber(value: unknown, key: string): number {

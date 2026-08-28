@@ -1,9 +1,17 @@
 import { z } from "zod";
 import {
-  aiConfiguration,
   aiResponseText,
   runAiProvider,
 } from "./drafts";
+import { selectedAiExecution } from "./selected-binding";
+
+type FlowAiEnv = {
+  DB?: D1Database;
+  AI?: { run(model: string, input: unknown, options?: unknown): Promise<unknown> };
+  AI_ENABLED?: string;
+  AI_MODEL?: string;
+  AI_GATEWAY_ID?: string;
+};
 
 const generatedSchema = z.object({
   screens: z
@@ -18,15 +26,28 @@ const generatedSchema = z.object({
     .max(5),
 });
 
-type FlowAiEnv = {
-  DB?: D1Database;
-  AI?: {
-    run(model: string, input: unknown, options?: unknown): Promise<unknown>;
-  };
-  AI_ENABLED?: string;
-  AI_MODEL?: string;
-  AI_GATEWAY_ID?: string;
-};
+const generatedJsonSchema = {
+  type: "object",
+  properties: {
+    screens: {
+      type: "array",
+      minItems: 1,
+      maxItems: 5,
+      items: {
+        type: "object",
+        properties: {
+          title: { type: "string", minLength: 1, maxLength: 80 },
+          text: { type: "string", minLength: 1, maxLength: 500 },
+          buttonText: { type: "string", minLength: 1, maxLength: 30 },
+        },
+        required: ["title", "text", "buttonText"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["screens"],
+  additionalProperties: false,
+} as const;
 
 function parseJson(text: string) {
   const normalized = text
@@ -39,9 +60,13 @@ function parseJson(text: string) {
   return JSON.parse(normalized.slice(start, end + 1)) as unknown;
 }
 
-export async function generateFlowDefinition(env: FlowAiEnv, prompt: string) {
-  const config = aiConfiguration(env);
-  if (!config.ready || !env.AI) throw new Error("ai_not_configured");
+export async function generateFlowDefinition(
+  env: FlowAiEnv,
+  prompt: string,
+  resolveExecution: typeof selectedAiExecution = selectedAiExecution,
+) {
+  const { ai, config } = await resolveExecution(env as unknown as Env);
+  if (!config.ready) throw new Error("ai_not_configured");
   let result: unknown;
   let configuredPrompt = "";
   let routeEnabled = true;
@@ -54,7 +79,7 @@ export async function generateFlowDefinition(env: FlowAiEnv, prompt: string) {
   if (!routeEnabled) throw new Error("route_disabled");
   try {
     result = await runAiProvider(
-      env.AI,
+      ai,
       config,
       {
         messages: [
@@ -75,6 +100,14 @@ export async function generateFlowDefinition(env: FlowAiEnv, prompt: string) {
         ],
         temperature: 0.2,
         max_tokens: 500,
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "smartzap_flow_definition",
+            strict: true,
+            schema: generatedJsonSchema,
+          },
+        },
       },
       "flow-generator",
     );

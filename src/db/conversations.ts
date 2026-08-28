@@ -591,6 +591,20 @@ export function conversationsDb(db: D1Database) {
         .run();
     },
 
+    async restartRetryableAiDraft(id: string): Promise<boolean> {
+      const result = await db
+        .prepare(
+          `UPDATE ai_drafts SET status = 'generating', error_code = NULL,
+           text_body = NULL, prompt_tokens = NULL, output_tokens = NULL,
+           updated_at = datetime('now')
+         WHERE id = ?1 AND status = 'failed'
+           AND error_code = 'automation_retryable'`,
+        )
+        .bind(id)
+        .run();
+      return result.meta.changes === 1;
+    },
+
     async listAiDrafts(conversationId: string, limit = 20): Promise<AiDraft[]> {
       return (
         await db

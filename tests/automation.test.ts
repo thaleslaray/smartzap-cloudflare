@@ -6,6 +6,7 @@ import {
   processAutomationEvent,
 } from "../src/ai/automation";
 import { isAutomationQueue, processAutomationMessages } from "../src";
+import { clearQaAiFault, setQaAiFault } from "../src/qa/ai-faults";
 
 async function createConversation(mode = "bot", text = "Qual é o horário?") {
   const contactId = crypto.randomUUID();
@@ -24,10 +25,11 @@ async function createConversation(mode = "bot", text = "Qual é o horário?") {
     ),
     env.DB.prepare(
       `INSERT OR IGNORE INTO knowledge_documents
-       (id,name,mime_type,r2_key,checksum,ai_search_item_id,status)
+       (id,name,mime_type,r2_key,checksum,ai_search_item_id,status,
+        ai_search_instance_id,ai_search_embedding_model)
        VALUES ('11111111-1111-4111-8111-111111111111','FAQ teste','text/plain',
        'knowledge/test/faq','0000000000000000000000000000000000000000000000000000000000000000',
-       'item-test','ready')`,
+       'item-test','ready','smartzap-knowledge-v2','@cf/baai/bge-m3')`,
     ),
     env.DB.prepare(
       `INSERT OR IGNORE INTO ai_agent_documents(agent_id,document_id)
@@ -112,7 +114,7 @@ describe("automação da Inbox", () => {
         } as unknown as Env,
         { kind: "inbound_automation", conversationId, sourceMessageId },
       );
-      expect(result).toBe("sent");
+      expect(result).toEqual({ disposition: "ack", status: "sent" });
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const payload = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
       expect(payload.text.body).toContain("preparar a proposta");
@@ -160,7 +162,7 @@ describe("automação da Inbox", () => {
         } as Env,
         { kind: "inbound_automation", conversationId, sourceMessageId },
       ),
-    ).toBe("skipped");
+    ).toEqual({ disposition: "ack", status: "skipped" });
     expect(
       await env.DB.prepare(
         "SELECT mode, human_mode_expires_at FROM conversations WHERE id = ?1",
@@ -180,7 +182,7 @@ describe("automação da Inbox", () => {
         sourceMessageId,
       },
     );
-    expect(result).toBe("skipped");
+    expect(result).toEqual({ disposition: "ack", status: "skipped" });
     expect(
       (
         await env.DB.prepare(
@@ -202,7 +204,7 @@ describe("automação da Inbox", () => {
         { ...env, INBOX_AUTOMATION_ENABLED: "true" } as Env,
         { kind: "inbound_automation", conversationId, sourceMessageId },
       );
-      expect(result).toBe("skipped");
+      expect(result).toEqual({ disposition: "ack", status: "skipped" });
       expect(
         await env.DB.prepare(
           "SELECT COUNT(*) AS n FROM ai_drafts WHERE conversation_id=?1",
@@ -225,7 +227,7 @@ describe("automação da Inbox", () => {
         { ...env, INBOX_AUTOMATION_ENABLED: "true" } as Env,
         { kind: "inbound_automation", conversationId, sourceMessageId },
       );
-      expect(result).toBe("skipped");
+      expect(result).toEqual({ disposition: "ack", status: "skipped" });
       expect(
         await env.DB.prepare(
           "SELECT COUNT(*) AS n FROM ai_drafts WHERE conversation_id=?1",
@@ -278,7 +280,7 @@ describe("automação da Inbox", () => {
       } as unknown as Env,
       { kind: "inbound_automation", conversationId, sourceMessageId },
     );
-    expect(result).toBe("skipped");
+    expect(result).toEqual({ disposition: "ack", status: "skipped" });
     expect(searchCalled).toBe(false);
     expect(modelCalled).toBe(false);
     expect(
@@ -319,7 +321,7 @@ describe("automação da Inbox", () => {
         sourceMessageId,
       },
     );
-    expect(result).toBe("skipped");
+    expect(result).toEqual({ disposition: "ack", status: "skipped" });
     expect(
       await env.DB.prepare(
         "SELECT mode, handoff_reason FROM conversations WHERE id = ?1",
@@ -404,6 +406,104 @@ describe("automação da Inbox", () => {
       "O horário oficial de atendimento é das 9h às 18h.",
     );
   });
+
+  it("preserva a reentrega após falha transitória do provider", async () => {
+    const { conversationId, sourceMessageId } = await createConversation();
+    const search = async () => ({
+      chunks: [{ text: "O horário oficial de atendimento é das 9h às 18h." }],
+    });
+    const aiSearch = {
+      create: async () => ({
+        items: { upload: async () => ({}), delete: async () => {} },
+        search,
+      }),
+      get: () => ({
+        items: { upload: async () => ({}), delete: async () => {} },
+        search,
+      }),
+    };
+    const base = {
+      ...env,
+      AI_ENABLED: "true",
+      AI_MODEL: "@cf/meta/llama-3.2-3b-instruct",
+      INBOX_AUTOMATION_ENABLED: "true",
+      AI_SEARCH: aiSearch,
+    };
+    const failed = await processAutomationEvent(
+      {
+        ...base,
+        AI: { run: async () => { throw new Error("provider indisponível"); } },
+      } as unknown as Env,
+      { kind: "inbound_automation", conversationId, sourceMessageId },
+    );
+    expect(failed).toEqual({ disposition: "retry", reason: "provider_error" });
+    expect(
+      await env.DB.prepare(
+        "SELECT status,error_code FROM ai_drafts WHERE request_key=?1",
+      ).bind(`auto:${sourceMessageId}`).first(),
+    ).toMatchObject({
+      status: "failed",
+      error_code: "automation_retryable",
+    });
+
+    let calls = 0;
+    await processAutomationEvent(
+      {
+        ...base,
+        AI: {
+          run: async () => {
+            calls += 1;
+            return { response: "Atendemos das 9h às 18h." };
+          },
+        },
+      } as unknown as Env,
+      { kind: "inbound_automation", conversationId, sourceMessageId },
+    );
+    expect(calls).toBe(1);
+    expect(
+      await env.DB.prepare(
+        "SELECT status,error_code FROM ai_drafts WHERE request_key=?1",
+      ).bind(`auto:${sourceMessageId}`).first(),
+    ).toMatchObject({ status: "approved", error_code: null });
+  });
+
+  it("classifica a indisponibilidade controlada do AI Search sem chamar o provider", async () => {
+    const { conversationId, sourceMessageId } = await createConversation();
+    let providerCalled = false;
+    await setQaAiFault(env, "ai_search_unavailable", 60);
+    try {
+      const result = await processAutomationEvent(
+        {
+          ...env,
+          ENVIRONMENT: "staging",
+          AI_ENABLED: "true",
+          INBOX_AUTOMATION_ENABLED: "true",
+          AI: {
+            run: async () => {
+              providerCalled = true;
+              throw new Error("não deveria chamar o provider");
+            },
+          },
+        } as unknown as Env,
+        { kind: "inbound_automation", conversationId, sourceMessageId },
+      );
+      expect(result).toEqual({
+        disposition: "retry",
+        reason: "ai_search_unavailable",
+      });
+      expect(providerCalled).toBe(false);
+      expect(
+        await env.DB.prepare(
+          "SELECT status,error_code FROM ai_drafts WHERE request_key=?1",
+        ).bind(`auto:${sourceMessageId}`).first(),
+      ).toMatchObject({
+        status: "failed",
+        error_code: "ai_search_unavailable",
+      });
+    } finally {
+      await clearQaAiFault(env);
+    }
+  });
 });
 
 describe("consumo individual da Queue de automação", () => {
@@ -441,5 +541,41 @@ describe("consumo individual da Queue de automação", () => {
     expect(first.retry).toHaveBeenCalledWith({ delaySeconds: 10 });
     expect(second.ack).toHaveBeenCalledOnce();
     expect(second.retry).not.toHaveBeenCalled();
+  });
+
+  it("não confirma uma falha transitória devolvida pelo processador", async () => {
+    const message = {
+      body: {
+        kind: "inbound_automation" as const,
+        conversationId: crypto.randomUUID(),
+        sourceMessageId: crypto.randomUUID(),
+      },
+      attempts: 3,
+      ack: vi.fn(),
+      retry: vi.fn(),
+    };
+    await processAutomationMessages([message], env, async () => [
+      { disposition: "retry", reason: "provider_error" },
+    ]);
+    expect(message.ack).not.toHaveBeenCalled();
+    expect(message.retry).toHaveBeenCalledWith({ delaySeconds: 20 });
+  });
+
+  it("confirma falha terminal para não criar loop de reenvio", async () => {
+    const message = {
+      body: {
+        kind: "inbound_automation" as const,
+        conversationId: crypto.randomUUID(),
+        sourceMessageId: crypto.randomUUID(),
+      },
+      attempts: 1,
+      ack: vi.fn(),
+      retry: vi.fn(),
+    };
+    await processAutomationMessages([message], env, async () => [
+      { disposition: "terminal", reason: "recipient_unavailable" },
+    ]);
+    expect(message.ack).toHaveBeenCalledOnce();
+    expect(message.retry).not.toHaveBeenCalled();
   });
 });

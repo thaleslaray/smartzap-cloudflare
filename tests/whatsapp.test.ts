@@ -38,7 +38,7 @@ describe("whatsappClient.sendTemplate", () => {
       messageStatus: "held_for_quality_assessment",
     });
     const call = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    expect(call[0]).toBe("https://graph.facebook.com/v25.0/111/messages");
+    expect(call[0]).toBe("https://graph.facebook.com/v26.0/111/messages");
     expect(JSON.parse(String(call[1]?.body))).toMatchObject({
       recipient_type: "individual",
     });
@@ -75,6 +75,40 @@ describe("whatsappClient.sendTemplate", () => {
       retryAfterSeconds: 30,
       ambiguous: false,
     });
+  });
+
+  it("traduz o erro opaco 135000 da Meta em orientação acionável", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 135000,
+              type: "OAuthException",
+              error_data: { details: "Generic user error" },
+              fbtrace_id: "TRACE_GENERIC",
+            },
+          }),
+          { status: 400 },
+        ),
+      ),
+    );
+
+    const result = await whatsappClient({ token: "t", phoneId: "111" }).sendTemplate(
+      "+5511999990001",
+      { name: "hello_world", language: "en_US" },
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 135000,
+      httpStatus: 400,
+      ambiguous: false,
+      fbtraceId: "TRACE_GENERIC",
+    });
+    expect(result.ok ? "" : result.detail).toContain("nome e o idioma exatos");
+    expect(result.ok ? "" : result.detail).not.toContain("Generic user error");
   });
 
   it("timeout e 5xx não estruturado viram resultado ambíguo, sem exception para retry cego", async () => {
@@ -195,7 +229,7 @@ describe("whatsappClient mídia e interativos", () => {
       contentType: "image/png",
       filename: "foto.png",
     })).resolves.toEqual({ id: "987654321" });
-    expect(fetchMock.mock.calls[0][0]).toBe("https://graph.facebook.com/v25.0/111/media");
+    expect(fetchMock.mock.calls[0][0]).toBe("https://graph.facebook.com/v26.0/111/media");
   });
 
   it("rejeita upload vazio, excessivo e MIME perigoso antes da rede", async () => {

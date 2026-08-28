@@ -989,10 +989,10 @@ export default function SettingsPage() {
           <div className="mt-5 rounded-xl border border-zinc-800 p-4">
             <div className="flex items-center gap-2 text-sm">
               <Bot size={16} className="text-primary-400" />
-              Workers AI
+              OpenAI via AI Gateway
             </div>
             <p className="mt-2 text-xs text-zinc-500">
-              Provedor único · {health.data?.ai.ready ? "Ativo" : "Pendente"}
+              Chave própria do cliente · {health.data?.ai.ready ? "Ativo" : "Pendente"}
             </p>
           </div>
         </aside>
