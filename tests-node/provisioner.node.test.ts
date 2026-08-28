@@ -13,6 +13,9 @@ import { cleanupExpiredOAuthSessions, clearSessionCookie, sessionCookie } from "
 const release: SmartZapReleaseManifest = {
   schemaVersion: 2,
   version: "test",
+  commitSha: "a".repeat(40),
+  channel: "rc",
+  databaseSchemaVersion: 3,
   createdAt: "2026-08-11T00:00:00Z",
   compatibilityDate: "2026-08-11",
   compatibilityFlags: ["nodejs_compat"],
@@ -179,6 +182,30 @@ describe("cliente Cloudflare", () => {
     await api.batchD1("database", [{ sql: "CREATE TABLE t (id INTEGER)" }]);
   });
 
+  it("abre uma sessão de assets nova para cada publicação do Worker", async () => {
+    let session = 0;
+    const mocked = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toContain("/assets-upload-session");
+      session += 1;
+      return Response.json({ success: true, result: { buckets: [], jwt: `completion-${session}` } });
+    });
+    vi.stubGlobal("fetch", mocked);
+    const api = new CloudflareApi("oauth", "a".repeat(32));
+    const assets = [{
+      path: "index.html",
+      sourcePath: "files/assets/index.html",
+      sha256: "c".repeat(64),
+      assetHash: "d".repeat(32),
+      size: 1,
+      contentType: "text/html",
+    }];
+    await expect(api.uploadAssets("smartzap-12ab34cd", new URL("https://example.test/release/manifest.json"), assets))
+      .resolves.toBe("completion-1");
+    await expect(api.uploadAssets("smartzap-12ab34cd", new URL("https://example.test/release/manifest.json"), assets))
+      .resolves.toBe("completion-2");
+    expect(mocked).toHaveBeenCalledTimes(2);
+  });
+
   it("envia migrações de Durable Objects como etapa única, não como lista", () => {
     const metadata = buildWorkerMetadata({
       names: deriveNames("smartzap-12ab34cd"),
@@ -191,6 +218,23 @@ describe("cliente Cloudflare", () => {
       new_sqlite_classes: ["RealtimeHub", "PhoneThrottle"],
     });
     expect(Array.isArray(metadata.migrations)).toBe(false);
+    expect(metadata.bindings).toEqual(expect.arrayContaining([
+      { name: "SMARTZAP_VERSION", type: "plain_text", text: "test" },
+      { name: "SMARTZAP_COMMIT", type: "plain_text", text: "a".repeat(40) },
+      { name: "SMARTZAP_SCHEMA_VERSION", type: "plain_text", text: "3" },
+      { name: "SMARTZAP_RELEASE_CHANNEL", type: "plain_text", text: "rc" },
+    ]));
+  });
+
+  it("não reaplica migrações de Durable Objects no deploy de rebinding", () => {
+    const metadata = buildWorkerMetadata({
+      names: deriveNames("smartzap-12ab34cd"),
+      release,
+      databaseId: "database",
+      secrets: { masterPassword: "senha", vaultKey: "chave" },
+      includeMigrations: false,
+    });
+    expect(metadata).not.toHaveProperty("migrations");
   });
 
   it("faz o bootstrap dos Durable Objects por deploy não versionado", async () => {
@@ -213,6 +257,45 @@ describe("cliente Cloudflare", () => {
       databaseId: "database",
       secrets: { masterPassword: "senha-segura-123", vaultKey: "a".repeat(43) },
     });
+  });
+
+  it("só aceita a instalação quando o Worker publicado executa o Workflow de diagnóstico", async () => {
+    const requests: Array<{ url: string; cookie: string | null }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requests.push({ url, cookie: new Headers(init?.headers).get("Cookie") });
+      if (url.includes("/workers/subdomain"))
+        return Response.json({ success: true, result: { subdomain: "qa-account" } });
+      if (url.endsWith("/api/auth/login"))
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Set-Cookie": "smartzap_session=sessao; Path=/; HttpOnly" } });
+      if (url.endsWith("/api/setup/infrastructure/probe"))
+        return Response.json({ ok: true });
+      throw new Error(`request inesperado: ${url}`);
+    }));
+    const api = new CloudflareApi("oauth", "a".repeat(32));
+    await expect(api.verifyDeployedSetupWorkflow("smartzap-12ab34cd", "senha-super-segura"))
+      .resolves.toBeUndefined();
+    expect(requests.map((entry) => entry.url)).toEqual([
+      expect.stringContaining("/workers/subdomain"),
+      "https://smartzap-12ab34cd.qa-account.workers.dev/api/auth/login",
+      "https://smartzap-12ab34cd.qa-account.workers.dev/api/setup/infrastructure/probe",
+    ]);
+    expect(requests.at(-1)?.cookie).toBe("smartzap_session=sessao");
+  });
+
+  it("falha fechado quando a publicação não consegue executar o Workflow", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/workers/subdomain"))
+        return Response.json({ success: true, result: { subdomain: "qa-account" } });
+      return new Response("indisponível", { status: 503 });
+    }));
+    const api = new CloudflareApi("oauth", "a".repeat(32));
+    const promise = api.verifyDeployedSetupWorkflow("smartzap-12ab34cd", "senha-super-segura");
+    const rejection = expect(promise).rejects.toThrow(/Workflow de diagnóstico não executou/);
+    await vi.runAllTimersAsync();
+    await rejection;
+    vi.useRealTimers();
   });
 
   it("remove consumidores antes do Worker e das Queues durante rollback", async () => {
@@ -302,6 +385,11 @@ describe("baseline final do D1", () => {
         sql: "INSERT INTO smartzap_install_migrations(name,sha256) VALUES (?, ?)",
         params: ["0001_fresh_install.sql", "d".repeat(64)],
       },
+      { sql: expect.stringContaining("CREATE TABLE IF NOT EXISTS smartzap_release_metadata") },
+      {
+        sql: expect.stringContaining("INSERT INTO smartzap_release_metadata"),
+        params: ["test", "a".repeat(40), "3", "rc", "c".repeat(64)],
+      },
     ]]);
     expect(queries).toHaveLength(1);
   });
@@ -329,7 +417,14 @@ describe("interface de instalação", () => {
     expect(response.headers.get("Content-Disposition")).toBe('inline; filename="guia.md"');
     expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
     expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
-    await expect(response.text()).resolves.toContain("# Guia completo: instaladores de sistemas na Cloudflare por OAuth");
+    const guide = await response.text();
+    expect(guide).toContain("# Guia completo: instalar sistemas na Cloudflare");
+    expect(guide).toContain("fork próprio");
+    expect(guide).toContain("instalação rápida por OAuth");
+    expect(guide).toContain("não recebe atualização automática");
+    expect(guide).toContain("Workers Builds");
+    expect(guide).not.toContain("Supabase");
+    expect(guide).not.toContain("QStash");
 
     const head = await provisionerWorker.fetch(new Request("https://instalar.escoladeautomacao.com/guia.md", { method: "HEAD" }), env);
     expect(head.status).toBe(200);
@@ -369,9 +464,33 @@ describe("interface de instalação", () => {
     expect(html).toContain('href="./oauth/start"');
     expect(html).toContain('json(API_BASE+"api/session")');
     expect(html).toContain('json(API_BASE+"api/plan"');
-    expect(html).toContain('json(API_BASE+"api/install"');
+    expect(html).toContain('fetch(API_BASE+"api/install"');
+    expect(html).toContain("response.body.getReader()");
     expect(sessionCookie("sessao", true, "/smartzap")).toContain("Path=/smartzap;");
     expect(clearSessionCookie(true, "/smartzap")).toContain("Path=/smartzap;");
+  });
+
+  it("acompanha instalações longas sem aparentar congelamento nem expor nomes internos", () => {
+    const html = installerHtml();
+    expect(html).toContain('id="install-progress"');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow');
+    expect(html).toContain('event.type==="progress"');
+    expect(html).toContain('event.type==="complete"');
+    expect(html).toContain('event.type==="error"');
+    expect(html).toContain("Aplicativo");
+    expect(html).toContain("Processamento seguro");
+    expect(html).not.toContain("Provisionando recursos. Não feche esta página");
+    expect(html).not.toContain('item.kind+" · "+item.name');
+    expect(html).not.toContain("SMARTZAP_VAULT_KEY=");
+  });
+
+  it("entrega JavaScript sintaticamente válido no HTML final do instalador", () => {
+    const html = installerHtml();
+    const script = html.match(/<script>([\s\S]*)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+    expect(() => new Function(script!)).not.toThrow();
+    expect(script).toContain('buffer.split("\\n")');
   });
 
   it("explica a ativação obrigatória do R2 e oferece retomada na conta correta", () => {
@@ -396,10 +515,6 @@ describe("interface de instalação", () => {
     expect(fork).toContain("npm run fork:deploy");
     expect(fork).toContain("SMARTZAP_INSTALL_ID");
     expect(fork).toContain("crypto.getRandomValues");
-    expect(fork).toContain("https://api.github.com/repos/");
-    expect(fork).toContain("repo.fork!==true");
-    expect(fork).toContain('repo.parent?.full_name!=="thaleslaray/smartzap-cloudflare"');
-    expect(fork).toContain('id="cloudflare-link" aria-disabled="true"');
     expect(fork).not.toContain("localStorage");
 
     const env = { PUBLIC_ORIGIN: "https://instalar.escoladeautomacao.com/smartzap" } as ProvisionerEnv;
@@ -408,7 +523,36 @@ describe("interface de instalação", () => {
     const quick = await provisionerWorker.fetch(new Request("https://instalar.escoladeautomacao.com/smartzap/quick/"), env);
     expect(await quick.text()).toContain("instalação rápida");
     const forkRoute = await provisionerWorker.fetch(new Request("https://instalar.escoladeautomacao.com/smartzap/fork/"), env);
-    expect(forkRoute.headers.get("Content-Security-Policy")).toContain("connect-src 'self' https://api.github.com");
     expect(await forkRoute.text()).toContain("O SmartZap passa a ser seu");
+  });
+
+  it("serve o seletor do SmartZap quando a rota pública remove o prefixo", async () => {
+    const env = { PUBLIC_ORIGIN: "https://instalar.escoladeautomacao.com/smartzap" } as ProvisionerEnv;
+    const root = await provisionerWorker.fetch(new Request("https://smartzap-provisioner.example/"), env);
+    expect(root.status).toBe(200);
+    expect(root.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    const body = await root.text();
+    expect(body).toContain("Meu próprio código");
+    expect(body).toContain("Instalação rápida");
+    expect(body).not.toContain("Instaladores oficiais");
+
+    const head = await provisionerWorker.fetch(new Request("https://smartzap-provisioner.example/", { method: "HEAD" }), env);
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    await expect(head.text()).resolves.toBe("");
+  });
+
+  it("aceita as rotas quando o portal público remove o prefixo /smartzap", async () => {
+    const env = { PUBLIC_ORIGIN: "https://instalar.escoladeautomacao.com/smartzap" } as ProvisionerEnv;
+    const quick = await provisionerWorker.fetch(new Request("https://smartzap-provisioner.example/quick/"), env);
+    expect(quick.status).toBe(200);
+    expect(await quick.text()).toContain("instalação rápida");
+
+    const plan = await provisionerWorker.fetch(new Request("https://smartzap-provisioner.example/api/plan", {
+      method: "POST",
+      headers: { Origin: "https://instalar.escoladeautomacao.com", "Content-Type": "application/json" },
+      body: JSON.stringify({ prefix: "smartzap-1234abcd" }),
+    }), env);
+    expect(plan.status).not.toBe(404);
   });
 });

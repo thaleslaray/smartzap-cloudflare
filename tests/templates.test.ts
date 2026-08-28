@@ -430,7 +430,19 @@ describe('settings API', () => {
       tokenRequiredScopesPresent: null,
       appWebhookMissingFields: null,
     })
-    expect(body.knowledge).toEqual({ total: 0, ready: 0, indexing: 0, failed: 0, searchConfigured: false })
+    expect(body.knowledge).toEqual({
+      total: 0,
+      ready: 0,
+      indexing: 0,
+      failed: 0,
+      searchConfigured: false,
+      searchReady: false,
+      instanceId: 'smartzap-knowledge-v2',
+      embeddingModel: '@cf/baai/bge-m3',
+      actualEmbeddingModel: null,
+      status: null,
+      lastUpdatedAt: null,
+    })
     expect(body.agents).toEqual(expect.objectContaining({ total: 1, active: 1, globalEnabled: true }))
   })
   it('health trata limite temporário da Meta como desconhecido e mantém o piloto bloqueado', async () => {
@@ -466,6 +478,66 @@ describe('settings API', () => {
       appWebhookRequiredFieldsPresent: null,
       appWebhookMissingFields: null,
     })
+  })
+
+  it('health continua íntegra quando a migração deixa a seleção de IA aguardando homologação', async () => {
+    const modelKey = 'openai:openai/gpt-5.6-sol'
+    const original = await env.DB.prepare(
+      `SELECT status, contract_fingerprint, corpus_fingerprint, prompt_fingerprint
+       FROM ai_model_catalog WHERE model_key=?1`,
+    ).bind(modelKey).first<{
+      status: string
+      contract_fingerprint: string | null
+      corpus_fingerprint: string | null
+      prompt_fingerprint: string | null
+    }>()
+    expect(original).toBeTruthy()
+    try {
+      await env.DB.prepare(
+        `UPDATE ai_model_catalog
+         SET status='candidate', contract_fingerprint=NULL,
+             corpus_fingerprint=NULL, prompt_fingerprint=NULL
+         WHERE model_key=?1`,
+      ).bind(modelKey).run()
+
+      const res = await SELF.fetch('https://x.com/api/settings/health', { headers: AUTH })
+      expect(res.status).toBe(200)
+      const body = await res.json() as {
+        ai: {
+          enabled: boolean
+          configured: boolean
+          ready: boolean
+          model: string | null
+          status: string
+          reason: string | null
+        }
+        knowledge: { searchConfigured: boolean }
+      }
+      expect(body.ai).toEqual({
+        enabled: false,
+        configured: false,
+        ready: false,
+        model: null,
+        status: 'disabled',
+        reason: 'primary_unavailable',
+      })
+      expect(body.knowledge).toEqual(expect.objectContaining({
+        searchConfigured: false,
+      }))
+    } finally {
+      await env.DB.prepare(
+        `UPDATE ai_model_catalog
+         SET status=?2, contract_fingerprint=?3,
+             corpus_fingerprint=?4, prompt_fingerprint=?5
+         WHERE model_key=?1`,
+      ).bind(
+        modelKey,
+        original!.status,
+        original!.contract_fingerprint,
+        original!.corpus_fingerprint,
+        original!.prompt_fingerprint,
+      ).run()
+    }
   })
 })
 

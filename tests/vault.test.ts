@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
   finalizeVaultRotation,
+  deleteVaultJsonWhenIdle,
   getVaultRotationStatus,
   hasValidVaultKey,
   readVaultJson,
@@ -33,6 +34,13 @@ describe("cofre de segredos", () => {
     expect(row?.key_version).toBe(1);
     expect(await readVaultJson(env.DB, KEY_A, name)).toEqual({ secret, appId: "123456" });
     await expect(readVaultJson(env.DB, KEY_B, name)).rejects.toThrow("não foi possível abrir o cofre");
+  });
+
+  it("remove um segredo somente com o cofre ocioso", async () => {
+    const name = `delete_${crypto.randomUUID().replaceAll("-", "")}`;
+    await writeVaultJson(env.DB, KEY_A, name, { secret: "não pode permanecer" });
+    await deleteVaultJsonWhenIdle(env.DB, name);
+    expect(await readVaultJson(env.DB, KEY_A, name)).toBeNull();
   });
 
   it("bloqueia gravações durante a rotação e só reabre após promoção", async () => {

@@ -1,18 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { useNavigate } from "react-router";
 import {
-  AlertTriangle,
   CheckCircle2,
-  Circle,
   Cloud,
-  LockKeyhole,
+  KeyRound,
   MessageCircle,
   RefreshCw,
   Send,
   Webhook,
 } from "lucide-react";
 import { api } from "../lib/api";
-import { Button, Card, PageError, PageHeader, inputClass } from "../components/ui";
+import { Button, Card, PageError, inputClass } from "../components/ui";
 
 type SetupCheck = {
   status: "pending" | "passed" | "failed";
@@ -22,37 +21,75 @@ type SetupCheck = {
 
 type SetupStatus = {
   infrastructure: Record<string, boolean>;
-  vault: { configured: boolean; rotationReady: boolean; rotationStatus: "idle" | "rotating" | "awaiting_promotion"; rotationUpdatedAt: string | null; metaStored: boolean };
-  meta: { configured: boolean; appId: string | null; phoneId: string | null; wabaId: string | null; callbackUrl: string | null; graphVersion: string };
+  vault: {
+    configured: boolean;
+    rotationReady: boolean;
+    rotationStatus: "idle" | "rotating" | "awaiting_promotion";
+    rotationUpdatedAt: string | null;
+    metaStored: boolean;
+  };
+  meta: {
+    configured: boolean;
+    appId: string | null;
+    phoneId: string | null;
+    wabaId: string | null;
+    callbackUrl: string | null;
+    graphVersion: string;
+  };
   templates: { approved: number };
   checks: Record<string, SetupCheck>;
-  installation: { status: "configuring" | "ready" | "failed"; last_step: string; last_error: string | null; revision: number } | null;
-  release?: {
-    version: string;
-    commit: string;
-    schemaVersion: string;
-    channel: string;
-    baselineSha256: string | null;
-    installedAt: string | null;
-    updatedAt: string | null;
-  };
+  installation: {
+    status: "configuring" | "ready" | "failed";
+    last_step: string;
+    last_error: string | null;
+    revision: number;
+  } | null;
   required: boolean;
   complete: boolean;
+  healthy?: boolean;
 };
 
-const emptyMeta = { token: "", appId: "", appSecret: "", verifyToken: "", phoneId: "", wabaId: "", graphVersion: "v25.0" };
+type StepId = "prepare" | "meta" | "webhook" | "templates" | "message" | "complete";
+
+type PreparationFeedback = {
+  tone: "warning" | "success";
+  title: string;
+  detail: string;
+};
+
+const emptyMeta = {
+  token: "",
+  appId: "",
+  appSecret: "",
+  verifyToken: "",
+  phoneId: "",
+  wabaId: "",
+  graphVersion: "v26.0",
+};
 
 const requiredInfrastructure = [
-  { key: "database", label: "Banco de dados D1", help: "Guarda contatos, campanhas e configurações." },
-  { key: "media", label: "Armazenamento de mídias R2", help: "Guarda arquivos usados em templates e conversas." },
-  { key: "webhookQueue", label: "Fila de webhooks e recuperação", help: "Recebe as confirmações enviadas pela Meta." },
-  { key: "automationQueue", label: "Fila de automações e recuperação", help: "Processa as automações sem travar a Inbox." },
-  { key: "conversionQueue", label: "Fila de conversões e recuperação", help: "Processa eventos opcionais de conversão com segurança." },
-  { key: "workflow", label: "Workflows de instalação e campanhas", help: "Executa o diagnóstico e os disparos em etapas seguras." },
-  { key: "durableObjects", label: "Componentes de tempo real", help: "Mantêm a Inbox atualizada e controlam a vazão." },
-  { key: "rateLimit", label: "Proteção contra tentativas de login", help: "Limita tentativas repetidas de acesso." },
-  { key: "cron", label: "Agendamento automático", help: "Executa verificações e reconciliações periódicas." },
+  "database",
+  "media",
+  "webhookQueue",
+  "automationQueue",
+  "conversionQueue",
+  "workflow",
+  "durableObjects",
+  "rateLimit",
+  "cron",
 ] as const;
+
+const steps: Array<{ id: Exclude<StepId, "complete">; label: string }> = [
+  { id: "prepare", label: "Preparar" },
+  { id: "meta", label: "Conectar Meta" },
+  { id: "webhook", label: "Receber mensagens" },
+  { id: "templates", label: "Sincronizar" },
+  { id: "message", label: "Confirmar envio" },
+];
+
+function errorMessage(error: unknown): string | null {
+  return error instanceof Error ? error.message : null;
+}
 
 function InlineNotice({
   title,
@@ -67,291 +104,414 @@ function InlineNotice({
     warning: "border-amber-500/25 bg-amber-500/[0.07] text-amber-100",
     error: "border-red-500/25 bg-red-500/[0.07] text-red-100",
     success: "border-emerald-400/25 bg-emerald-400/[0.07] text-emerald-100",
-    neutral: "border-white/10 bg-white/[0.03] text-zinc-300",
+    neutral: "border-white/10 bg-white/[0.03] text-zinc-200",
   }[tone];
   return (
-    <div className={`mt-4 rounded-xl border p-4 text-sm ${styles}`} role={tone === "error" ? "alert" : "status"}>
+    <div className={`rounded-xl border p-4 text-sm ${styles}`} role={tone === "error" ? "alert" : "status"}>
       <p className="font-semibold">{title}</p>
-      <div className="mt-1 text-sm leading-relaxed text-zinc-400">{children}</div>
+      <div className="mt-1 leading-relaxed text-[#b4b4bb]">{children}</div>
     </div>
   );
 }
 
-function StepIcon({ ready }: { ready: boolean }) {
-  return ready
-    ? <CheckCircle2 size={20} className="shrink-0 text-[#96f6bc]" aria-hidden="true" />
-    : <Circle size={20} className="shrink-0 text-zinc-600" aria-hidden="true" />;
+function StepHeader({
+  icon,
+  eyebrow,
+  title,
+  description,
+}: {
+  icon: ReactNode;
+  eyebrow: string;
+  title: string;
+  description: string;
+}) {
+  return (
+    <div className="flex items-start gap-4">
+      <span className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-primary-400/20 bg-primary-400/10 text-primary-400">
+        {icon}
+      </span>
+      <div className="min-w-0">
+        <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#86efac]">{eyebrow}</p>
+        <h2 className="mt-1 text-2xl font-semibold tracking-tight text-zinc-50">{title}</h2>
+        <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#b4b4bb]">{description}</p>
+      </div>
+    </div>
+  );
 }
 
-function errorMessage(error: unknown): string | null {
-  return error instanceof Error ? error.message : null;
+function SetupProgress({ activeStep }: { activeStep: StepId }) {
+  const activeIndex = activeStep === "complete"
+    ? steps.length
+    : Math.max(0, steps.findIndex((step) => step.id === activeStep));
+  const completed = activeStep === "complete" ? steps.length : activeIndex;
+  const percent = activeStep === "complete" ? 100 : Math.max(8, (activeIndex / steps.length) * 100);
+  const currentLabel = activeStep === "complete" ? "Tudo pronto" : steps[activeIndex]?.label;
+
+  return (
+    <div className="rounded-2xl border border-white/10 bg-white/[0.025] px-5 py-4" aria-label="Progresso da configuração">
+      <div className="flex items-center justify-between gap-4 text-sm">
+        <span className="font-medium text-zinc-200">
+          {activeStep === "complete" ? "5 de 5 etapas concluídas" : `Etapa ${activeIndex + 1} de ${steps.length}`}
+        </span>
+        <span className="text-zinc-500">{currentLabel}</span>
+      </div>
+      <div
+        className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/[0.07]"
+        role="progressbar"
+        aria-label="Progresso da configuração"
+        aria-valuemin={0}
+        aria-valuemax={steps.length}
+        aria-valuenow={completed}
+        aria-valuetext={activeStep === "complete" ? "Configuração concluída" : `${completed} de ${steps.length} etapas concluídas`}
+      >
+        <div className="h-full rounded-full bg-primary-400 transition-[width] duration-300 ease-out" style={{ width: `${percent}%` }} />
+      </div>
+    </div>
+  );
 }
 
 export default function Setup() {
   const client = useQueryClient();
+  const navigate = useNavigate();
   const status = useQuery({
     queryKey: ["setup-status"],
     queryFn: () => api<SetupStatus>("/api/setup/status"),
-    // Webhooks e Queues concluem gates sem uma ação do usuário. Enquanto a
-    // instalação estiver aberta, a tela acompanha esse estado automaticamente.
     refetchInterval: (query) => query.state.data?.complete ? false : 3_000,
   });
   const [meta, setMeta] = useState(emptyMeta);
   const [test, setTest] = useState({ phone: "", templateName: "hello_world", language: "en_US", authorized: false });
-  const refresh = () => client.invalidateQueries({ queryKey: ["setup-status"] });
+  const [preparationFeedback, setPreparationFeedback] = useState<PreparationFeedback | null>(null);
+  const refresh = () => Promise.all([
+    client.invalidateQueries({ queryKey: ["setup-status"] }),
+    client.invalidateQueries({ queryKey: ["setup-gate"] }),
+  ]);
+
   const saveMeta = useMutation({
     mutationFn: () => api<{ callbackUrl: string }>("/api/setup/meta", { method: "PUT", body: JSON.stringify(meta) }),
-    onSuccess: () => { setMeta(emptyMeta); refresh(); },
+    onSuccess: () => { setMeta(emptyMeta); void refresh(); },
   });
   const configureWebhook = useMutation({
     mutationFn: () => api<{ callbackUrl: string }>("/api/setup/meta/webhook/configure", { method: "POST" }),
     onSuccess: refresh,
   });
-  const validateMeta = useMutation({ mutationFn: () => api("/api/setup/meta/validate", { method: "POST" }), onSuccess: refresh });
-  const probeInfrastructure = useMutation({ mutationFn: () => api("/api/setup/infrastructure/probe", { method: "POST" }), onSuccess: refresh });
-  const rotateVault = useMutation({ mutationFn: () => api("/api/setup/vault/rotate", { method: "POST" }), onSuccess: refresh });
-  const finalizeVault = useMutation({ mutationFn: () => api("/api/setup/vault/finalize", { method: "POST" }), onSuccess: refresh });
-  const recoverVault = useMutation({ mutationFn: () => api("/api/setup/vault/recover", { method: "POST" }), onSuccess: refresh });
-  const sync = useMutation({ mutationFn: () => api("/api/setup/templates/sync", { method: "POST" }), onSuccess: refresh });
+  const validateMeta = useMutation({
+    mutationFn: () => api("/api/setup/meta/validate", { method: "POST" }),
+    onSuccess: refresh,
+  });
+  const probeInfrastructure = useMutation({
+    mutationFn: () => api("/api/setup/infrastructure/probe", { method: "POST" }),
+    onMutate: () => setPreparationFeedback(null),
+    onSuccess: async () => {
+      await refresh();
+      const next = client.getQueryData<SetupStatus>(["setup-status"]);
+      const nextInfrastructureReady = requiredInfrastructure.every(
+        (key) => next?.infrastructure[key] === true,
+      );
+      const nextVaultReady = Boolean(next?.vault.configured)
+        && next?.vault.rotationStatus === "idle";
+
+      if (nextInfrastructureReady && nextVaultReady) {
+        setPreparationFeedback({
+          tone: "success",
+          title: "Preparação confirmada",
+          detail: "Tudo certo por aqui. Vamos continuar para a próxima etapa.",
+        });
+        return;
+      }
+
+      if (!next?.vault.configured) {
+        setPreparationFeedback({
+          tone: "warning",
+          title: "Verificação concluída: a instalação ainda não foi finalizada",
+          detail: "Conclua a etapa pendente na página onde iniciou a instalação e tente novamente.",
+        });
+        return;
+      }
+
+      setPreparationFeedback({
+        tone: "warning",
+        title: "Verificação concluída: ainda estamos preparando o SmartZap",
+        detail: "Aguarde alguns instantes e tente novamente. Seu progresso foi preservado.",
+      });
+    },
+  });
+  const sync = useMutation({
+    mutationFn: () => api("/api/setup/templates/sync", { method: "POST" }),
+    onSuccess: refresh,
+  });
   const send = useMutation({
     mutationFn: () => api("/api/setup/test-message", { method: "POST", body: JSON.stringify(test) }),
     onSuccess: refresh,
   });
-  const complete = useMutation({ mutationFn: () => api("/api/setup/complete", { method: "POST" }), onSuccess: refresh });
+  const complete = useMutation({
+    mutationFn: () => api("/api/setup/complete", { method: "POST" }),
+    onSuccess: refresh,
+  });
 
-  const pageError = status.error ?? rotateVault.error ?? finalizeVault.error ?? recoverVault.error;
-  if (status.isLoading) return <p className="text-sm text-zinc-500" role="status">Verificando sua instalação…</p>;
-  if (!status.data) return <PageError message={errorMessage(pageError) ?? undefined} onRetry={() => status.refetch()} />;
+  useEffect(() => {
+    if (!status.data?.required || !status.data.complete) return;
+    void client.invalidateQueries({ queryKey: ["setup-gate"] }).then(() => navigate("/", { replace: true }));
+  }, [client, navigate, status.data?.complete, status.data?.required]);
+
+  if (status.isLoading) {
+    return (
+      <div className="mx-auto flex min-h-[55dvh] w-full max-w-[760px] items-center justify-center" role="status">
+        <div className="text-center">
+          <RefreshCw className="mx-auto animate-spin text-primary-400" size={24} aria-hidden="true" />
+          <p className="mt-4 text-sm text-zinc-400">Verificando sua instalação…</p>
+        </div>
+      </div>
+    );
+  }
+  if (!status.data) return <PageError message={errorMessage(status.error) ?? undefined} onRetry={() => status.refetch()} />;
 
   const data = status.data;
-  const release = data.release ?? {
-    version: "não identificada",
-    commit: "não identificado",
-    schemaVersion: "não identificado",
-    channel: "não identificado",
-    baselineSha256: null,
-    installedAt: null,
-    updatedAt: null,
-  };
-  const missingInfrastructure = requiredInfrastructure.filter(({ key }) => data.infrastructure[key] !== true);
+  const missingInfrastructure = requiredInfrastructure.filter((key) => data.infrastructure[key] !== true);
   const infraReady = missingInfrastructure.length === 0;
   const metaCheck = data.checks.meta_credentials;
   const templatesCheck = data.checks.templates;
   const messageCheck = data.checks.real_message;
-  const metaProblem = errorMessage(saveMeta.error) ?? errorMessage(configureWebhook.error) ?? errorMessage(validateMeta.error) ?? (metaCheck?.status === "failed" ? metaCheck.detail : null);
-  const templateProblem = errorMessage(sync.error) ?? (templatesCheck?.status === "failed" ? templatesCheck.detail : null);
-  const messageProblem = errorMessage(send.error) ?? (messageCheck?.status === "failed" ? messageCheck.detail : null);
+  const vaultReady = data.vault.configured && data.vault.rotationStatus === "idle";
+  const metaSaved = data.vault.metaStored || data.meta.configured;
+
+  const activeStep: StepId = !infraReady || !vaultReady
+    ? "prepare"
+    : !metaSaved || metaCheck?.status === "failed"
+      ? "meta"
+      : metaCheck?.status !== "passed"
+        ? "webhook"
+        : templatesCheck?.status !== "passed"
+          ? "templates"
+          : messageCheck?.status !== "passed"
+            ? "message"
+            : "complete";
+
+  const metaProblem = errorMessage(saveMeta.error)
+    ?? errorMessage(configureWebhook.error)
+    ?? errorMessage(validateMeta.error)
+    ?? (metaCheck?.status === "failed" ? "connection_failed" : null);
+  const templateProblem = errorMessage(sync.error)
+    ?? (templatesCheck?.status === "failed" ? "templates_unavailable" : null);
+  const messageProblem = errorMessage(send.error)
+    ?? (messageCheck?.status === "failed" ? messageCheck.detail : null);
   const infrastructureProblem = errorMessage(probeInfrastructure.error);
   const completeProblem = errorMessage(complete.error);
-  const coreReady = infraReady
-    && data.vault.configured
-    && data.vault.rotationStatus === "idle"
-    && metaCheck?.status === "passed"
-    && templatesCheck?.status === "passed"
-    && messageCheck?.status === "passed";
-
-  const failedStepTarget = data.installation?.last_step.startsWith("meta")
-    ? "setup-meta"
-    : data.installation?.last_step === "templates"
-      ? "setup-templates"
-      : data.installation?.last_step.startsWith("real_message")
-        ? "setup-message"
-        : "setup-infrastructure";
-  const resumeInstallation = () => {
-    if (failedStepTarget === "setup-infrastructure") {
-      probeInfrastructure.mutate();
-      return;
-    }
-    refresh();
-    const target = document.getElementById(failedStepTarget);
-    target?.scrollIntoView({ behavior: "smooth", block: "start" });
-    target?.querySelector<HTMLElement>("input, button")?.focus({ preventScroll: true });
-  };
 
   return (
-    <div className="mx-auto max-w-[1040px] space-y-6 pb-20">
-      <PageHeader
-        title="Configuração inicial"
-        subtitle="Siga os três passos. Seu progresso é salvo e esta tela verifica as confirmações automaticamente."
-      />
-      <div className="flex flex-wrap gap-x-5 gap-y-2 rounded-xl border border-white/10 bg-white/[0.025] px-4 py-3 text-xs text-zinc-500" aria-label="Identidade da versão instalada">
-        <span><strong className="text-zinc-300">Versão</strong> {release.version}</span>
-        <span><strong className="text-zinc-300">Canal</strong> {release.channel}</span>
-        <span><strong className="text-zinc-300">Schema</strong> {release.schemaVersion}</span>
-        <span title={release.commit}><strong className="text-zinc-300">Commit</strong> {release.commit.slice(0, 12)}</span>
-      </div>
-      {pageError && <PageError message={errorMessage(pageError) ?? undefined} onRetry={() => status.refetch()} />}
+    <div className="mx-auto w-full max-w-[760px] pb-16">
+      <header className="mb-7 text-center sm:text-left">
+        <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#86efac]">Configuração guiada</p>
+        <h1 className="mt-2 text-3xl font-semibold tracking-[-0.03em] text-zinc-50 sm:text-4xl">Prepare seu SmartZap</h1>
+        <p className="mx-auto mt-3 max-w-xl text-sm leading-relaxed text-zinc-400 sm:mx-0">
+          Uma etapa por vez. O progresso é salvo automaticamente e o aplicativo será liberado somente quando tudo estiver confirmado.
+        </p>
+      </header>
 
-      {data.installation?.status === "failed" && (
-        <Card className="border-red-500/30 bg-red-500/[0.06] p-5 sm:p-6" role="alert">
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 shrink-0 text-red-400" size={21} aria-hidden="true" />
-            <div className="min-w-0 flex-1">
-              <h2 className="font-semibold text-red-100">A instalação parou nesta etapa</h2>
-              <p className="mt-1 text-sm leading-relaxed text-zinc-400">
-                {data.installation.last_error || "Não foi possível concluir a última verificação."} Seu progresso foi preservado.
-              </p>
-              <Button
-                className="mt-4"
-                type="button"
-                variant="secondary"
-                loading={probeInfrastructure.isPending && failedStepTarget === "setup-infrastructure"}
-                onClick={resumeInstallation}
-              >
-                {failedStepTarget === "setup-infrastructure" ? "Testar novamente" : "Revisar esta etapa"}
+      <SetupProgress activeStep={activeStep} />
+
+      <section key={activeStep} className="setup-step-enter mt-6" aria-live="polite">
+        {activeStep === "prepare" && (
+          <Card className="p-5 sm:p-7" id="setup-infrastructure">
+            <StepHeader
+              icon={<Cloud size={22} aria-hidden="true" />}
+              eyebrow="Etapa 1"
+              title="Preparando seu SmartZap"
+              description="Estamos concluindo os últimos ajustes para deixar tudo pronto. Isso acontece automaticamente."
+            />
+            <div className="mt-6 space-y-4">
+              {!data.vault.configured && (
+                <InlineNotice title="Conclua a instalação para continuar" tone="warning">
+                  Volte à página onde iniciou a instalação e conclua a etapa pendente. Depois, retorne aqui e verifique novamente.
+                </InlineNotice>
+              )}
+              {data.vault.configured && !infraReady && (
+                <InlineNotice title="A instalação ainda está sendo preparada" tone="neutral">
+                  Você não precisa configurar nada nesta tela. Aguarde alguns instantes; o SmartZap verifica tudo automaticamente.
+                </InlineNotice>
+              )}
+              {data.vault.configured && data.vault.rotationStatus !== "idle" && (
+                <InlineNotice title="A proteção das credenciais está sendo atualizada" tone="neutral">
+                  Aguarde a conclusão para continuar. Suas informações permanecem protegidas durante todo o processo.
+                </InlineNotice>
+              )}
+              {data.installation?.status === "failed" && (
+                <InlineNotice title="Não conseguimos concluir a preparação" tone="error">
+                  Seu progresso foi preservado. Tente novamente; se o problema continuar, procure o suporte.
+                </InlineNotice>
+              )}
+              {infrastructureProblem && (
+                <InlineNotice title="Não conseguimos verificar a instalação" tone="error">
+                  Confira sua conexão e tente novamente. Seu progresso foi preservado.
+                </InlineNotice>
+              )}
+              {preparationFeedback && (
+                <InlineNotice title={preparationFeedback.title} tone={preparationFeedback.tone}>
+                  {preparationFeedback.detail}
+                </InlineNotice>
+              )}
+              <Button type="button" loading={probeInfrastructure.isPending} onClick={() => probeInfrastructure.mutate()} className="w-full sm:w-auto">
+                {probeInfrastructure.isPending ? "Verificando…" : "Verificar novamente"}
               </Button>
             </div>
-          </div>
-        </Card>
-      )}
+          </Card>
+        )}
 
-      <div className="grid gap-4 md:grid-cols-3" id="setup-infrastructure">
-        <Card className="p-5">
-          <Cloud className="text-[#96f6bc]" aria-hidden="true" />
-          <p className="mt-4 font-semibold">Infraestrutura</p>
-          <p className="mt-1 text-sm text-zinc-500">
-            {infraReady ? "Todos os recursos obrigatórios estão prontos." : `${missingInfrastructure.length} recurso(s) precisa(m) de atenção.`}
-          </p>
-          <Button className="mt-4" type="button" variant="secondary" loading={probeInfrastructure.isPending} onClick={() => probeInfrastructure.mutate()}>
-            Verificar recursos
-          </Button>
-        </Card>
-        <Card className="p-5">
-          <LockKeyhole className="text-[#96f6bc]" aria-hidden="true" />
-          <p className="mt-4 font-semibold">Cofre</p>
-          <p className="mt-1 text-sm text-zinc-500">{data.vault.configured ? "Chave de proteção disponível." : "Chave do cofre ausente."}</p>
-        </Card>
-        <Card className="p-5">
-          <MessageCircle className="text-[#96f6bc]" aria-hidden="true" />
-          <p className="mt-4 font-semibold">Núcleo</p>
-          <p className="mt-1 text-sm text-zinc-500">{data.complete ? "SmartZap liberado" : "Aguardando a homologação"}</p>
-        </Card>
-      </div>
+        {activeStep === "meta" && (
+          <Card className="p-5 sm:p-7" id="setup-meta">
+            <StepHeader
+              icon={<KeyRound size={22} aria-hidden="true" />}
+              eyebrow="Etapa 2"
+              title="Conecte sua conta da Meta"
+              description="Informe os dados da sua conta do WhatsApp Business. Eles serão protegidos e não voltarão a aparecer nesta tela."
+            />
+            <form className="mt-7 space-y-5" onSubmit={(event) => { event.preventDefault(); saveMeta.mutate(); }}>
+              <div>
+                <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-token">Token permanente</label>
+                <input id="setup-token" className={inputClass} type="password" autoComplete="off" value={meta.token} onChange={(event) => setMeta({ ...meta, token: event.target.value })} required />
+              </div>
+              <div className="grid gap-5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-app-id">App ID</label>
+                  <input id="setup-app-id" className={inputClass} value={meta.appId} onChange={(event) => setMeta({ ...meta, appId: event.target.value })} required />
+                </div>
+                <div>
+                  <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-app-secret">App Secret</label>
+                  <input id="setup-app-secret" className={inputClass} type="password" autoComplete="off" value={meta.appSecret} onChange={(event) => setMeta({ ...meta, appSecret: event.target.value })} required />
+                </div>
+                <div>
+                  <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-verify-token">Verify Token</label>
+                  <input id="setup-verify-token" className={inputClass} type="password" autoComplete="off" value={meta.verifyToken} onChange={(event) => setMeta({ ...meta, verifyToken: event.target.value })} required />
+                </div>
+                <div>
+                  <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-phone-id">Phone Number ID</label>
+                  <input id="setup-phone-id" className={inputClass} value={meta.phoneId} onChange={(event) => setMeta({ ...meta, phoneId: event.target.value })} required />
+                </div>
+                <div>
+                  <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-waba-id">WABA ID</label>
+                  <input id="setup-waba-id" className={inputClass} value={meta.wabaId} onChange={(event) => setMeta({ ...meta, wabaId: event.target.value })} required />
+                </div>
+              </div>
+              {metaProblem && (
+                <InlineNotice title="Não foi possível conectar à Meta" tone="error">
+                  Confira os dados informados e tente novamente. Se o problema continuar, valide o acesso da conta no painel da Meta.
+                </InlineNotice>
+              )}
+              <Button type="submit" loading={saveMeta.isPending} className="w-full sm:w-auto">Salvar e continuar</Button>
+            </form>
+          </Card>
+        )}
 
-      {!infraReady && (
-        <Card className="p-5 sm:p-6" role="alert" aria-labelledby="missing-resources-title">
-          <h2 id="missing-resources-title" className="font-semibold">O que falta na Cloudflare</h2>
-          <p className="mt-1 text-sm text-zinc-500">Confira estes itens no Worker antes de continuar:</p>
-          <ul className="mt-4 grid gap-3 sm:grid-cols-2">
-            {missingInfrastructure.map(({ key, label, help }) => (
-              <li key={key} className="rounded-xl border border-amber-500/20 bg-amber-500/[0.05] p-4">
-                <p className="text-sm font-semibold text-amber-100">{label}</p>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-500">{help}</p>
-              </li>
-            ))}
-          </ul>
-          <p className="mt-4 text-sm text-zinc-400">
-            Abra <strong>Cloudflare → Workers &amp; Pages → seu SmartZap → Configurações</strong>, corrija o recurso indicado e volte para “Verificar recursos”.
-          </p>
-          {infrastructureProblem && <InlineNotice title="A verificação não terminou" tone="error">{infrastructureProblem}</InlineNotice>}
-        </Card>
-      )}
+        {activeStep === "webhook" && (
+          <Card className="p-5 sm:p-7" id="setup-webhook">
+            <StepHeader
+              icon={<Webhook size={22} aria-hidden="true" />}
+              eyebrow="Etapa 3"
+              title="Ative o recebimento de mensagens"
+              description="O SmartZap fará a configuração necessária e confirmará automaticamente se a conta pode receber mensagens."
+            />
+            <div className="mt-7 space-y-4">
+              {metaCheck?.status === "pending" && (
+                <InlineNotice title="Validando a conexão" tone="neutral">Isso costuma levar apenas alguns segundos. Esta tela verifica o resultado automaticamente.</InlineNotice>
+              )}
+              {metaProblem && <InlineNotice title="Não foi possível ativar o recebimento" tone="error">Confira o acesso da conta e tente novamente.</InlineNotice>}
+              <div className="flex flex-col gap-3 sm:flex-row">
+                <Button type="button" loading={configureWebhook.isPending} onClick={() => configureWebhook.mutate()}>Ativar recebimento</Button>
+                <Button type="button" variant="secondary" loading={validateMeta.isPending} onClick={() => validateMeta.mutate()}>Verificar novamente</Button>
+              </div>
+            </div>
+          </Card>
+        )}
 
-      {!data.vault.configured && (
-        <Card className="p-5 sm:p-6" role="alert">
-          <h2 className="font-semibold">Adicione a chave do cofre</h2>
-          <p className="mt-2 text-sm leading-relaxed text-zinc-400">
-            Na Cloudflare, adicione um secret chamado <code>SMARTZAP_VAULT_KEY</code> com a chave salva no arquivo de recuperação. Não cole a chave nesta tela.
-          </p>
-        </Card>
-      )}
+        {activeStep === "templates" && (
+          <Card className="p-5 sm:p-7" id="setup-templates">
+            <StepHeader
+              icon={<RefreshCw size={22} aria-hidden="true" />}
+              eyebrow="Etapa 4"
+              title="Sincronize seus templates"
+              description="Vamos importar os templates aprovados na sua conta para que o primeiro envio possa ser confirmado."
+            />
+            <div className="mt-7 space-y-4">
+              {templateProblem && (
+                <InlineNotice title="Nenhum template aprovado foi encontrado" tone="error">
+                  Confirme na Meta se existe um modelo de mensagem aprovado para esta conta e tente novamente.
+                </InlineNotice>
+              )}
+              {data.templates.approved > 0 && (
+                <InlineNotice title={`${data.templates.approved} template(s) encontrado(s)`} tone="success">A lista está pronta para ser confirmada.</InlineNotice>
+              )}
+              <Button type="button" loading={sync.isPending} onClick={() => sync.mutate()} className="w-full sm:w-auto">Sincronizar templates</Button>
+            </div>
+          </Card>
+        )}
 
-      <Card className="p-5 sm:p-6" id="setup-meta">
-        <div className="mb-5 flex items-start gap-3">
-          <StepIcon ready={metaCheck?.status === "passed"} />
-          <div><h2 className="font-semibold">1. Conectar Meta e WhatsApp</h2><p className="mt-1 text-sm text-zinc-500">As credenciais são cifradas antes de entrar no banco.</p></div>
-        </div>
-        <form className="grid gap-4 sm:grid-cols-2" onSubmit={(event) => { event.preventDefault(); saveMeta.mutate(); }}>
-          {([
-            ["token", "Token permanente", "password"], ["appId", "App ID", "text"],
-            ["appSecret", "App Secret", "password"], ["verifyToken", "Verify Token", "password"],
-            ["phoneId", "Phone Number ID", "text"], ["wabaId", "WABA ID", "text"],
-          ] as const).map(([key, label, type]) => (
-            <label key={key} className="text-sm text-zinc-400">
-              {label}
-              <input className={`${inputClass} mt-2`} type={type} value={meta[key]} autoComplete="off" required onChange={(event) => setMeta((current) => ({ ...current, [key]: event.target.value }))} />
-            </label>
-          ))}
-          <label className="text-sm text-zinc-400">Versão Graph<input className={`${inputClass} mt-2`} value={meta.graphVersion} onChange={(event) => setMeta((current) => ({ ...current, graphVersion: event.target.value }))} /></label>
-          <div className="flex flex-wrap items-end gap-3">
-            <Button loading={saveMeta.isPending} disabled={!data.vault.configured} type="submit">Salvar com segurança</Button>
-            <Button loading={configureWebhook.isPending} disabled={!data.vault.metaStored} type="button" variant="secondary" onClick={() => configureWebhook.mutate()}>Configurar webhook</Button>
-            <Button loading={validateMeta.isPending} disabled={!data.vault.metaStored} type="button" variant="secondary" onClick={() => validateMeta.mutate()}>Verificar novamente</Button>
-          </div>
-        </form>
-        {metaProblem && (
-          <InlineNotice title="Não foi possível conectar à Meta" tone="error">
-            {metaProblem} Confira o token, o App ID, a WABA e o Phone Number ID e tente novamente.
-          </InlineNotice>
+        {activeStep === "message" && (
+          <Card className="p-5 sm:p-7" id="setup-message">
+            <StepHeader
+              icon={<MessageCircle size={22} aria-hidden="true" />}
+              eyebrow="Etapa 5"
+              title={messageCheck?.status === "pending" ? "Aguardando a confirmação do WhatsApp" : "Confirme uma mensagem real"}
+              description={messageCheck?.status === "pending"
+                ? "A mensagem já foi aceita. Agora vamos confirmar o envio, a entrega e a leitura."
+                : "Envie somente para um número que autorizou este teste e abra a mensagem recebida no WhatsApp."}
+            />
+            {messageCheck?.status === "pending" ? (
+              <div className="mt-7">
+                <InlineNotice title="Acompanhamento automático" tone="neutral">
+                  O SmartZap acompanha automaticamente até confirmar que a mensagem foi enviada, entregue e lida. Você pode permanecer nesta tela.
+                </InlineNotice>
+                <Button type="button" variant="secondary" className="mt-4 w-full sm:w-auto" onClick={() => status.refetch()}>Verificar agora</Button>
+              </div>
+            ) : (
+              <form className="mt-7 space-y-5" onSubmit={(event) => { event.preventDefault(); send.mutate(); }}>
+                <div>
+                  <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-phone">Telefone autorizado</label>
+                  <input id="setup-phone" className={inputClass} inputMode="tel" placeholder="+55…" value={test.phone} onChange={(event) => setTest({ ...test, phone: event.target.value })} required />
+                </div>
+                <div className="grid gap-5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-template">Template</label>
+                    <input id="setup-template" className={inputClass} value={test.templateName} onChange={(event) => setTest({ ...test, templateName: event.target.value })} required />
+                  </div>
+                  <div>
+                    <label className="mb-2 block text-sm text-zinc-300" htmlFor="setup-language">Idioma</label>
+                    <input id="setup-language" className={inputClass} value={test.language} onChange={(event) => setTest({ ...test, language: event.target.value })} required />
+                  </div>
+                </div>
+                <label className="flex items-start gap-3 text-sm leading-relaxed text-zinc-400">
+                  <input type="checkbox" className="mt-1 size-4 accent-emerald-400" checked={test.authorized} onChange={(event) => setTest({ ...test, authorized: event.target.checked })} />
+                  Confirmo que este número autorizou a mensagem de teste.
+                </label>
+                {messageProblem && (
+                  <InlineNotice title="A Meta não aceitou a mensagem" tone="error">
+                    {messageProblem === "message_unconfirmed"
+                      ? "Confira o número autorizado e tente novamente."
+                      : messageProblem}
+                  </InlineNotice>
+                )}
+                <Button type="submit" loading={send.isPending} disabled={!test.authorized} className="w-full gap-2 sm:w-auto">
+                  <Send size={17} aria-hidden="true" />
+                  Enviar mensagem de teste
+                </Button>
+              </form>
+            )}
+          </Card>
         )}
-        {metaCheck?.status === "pending" && (
-          <InlineNotice title="Credenciais salvas" tone="warning">Agora selecione “Configurar webhook”. O SmartZap fará a configuração e a validação na Meta sem mostrar seus segredos.</InlineNotice>
-        )}
-        {metaCheck?.status === "passed" && (
-          <InlineNotice title="Meta e WhatsApp conectados" tone="success">Token, aplicativo, WABA e número foram validados.</InlineNotice>
-        )}
-        {data.meta.callbackUrl && (
-          <div className="mt-5 rounded-xl border border-white/10 p-4 text-sm">
-            <p className="font-semibold text-zinc-200"><Webhook className="mr-2 inline text-[#96f6bc]" size={17} aria-hidden="true" />Endereço do webhook</p>
-            <code className="mt-2 block break-all text-zinc-300">{data.meta.callbackUrl}</code>
-            <p className="mt-2 text-xs leading-relaxed text-zinc-500">O SmartZap configura este endereço automaticamente. Use-o apenas para conferir a configuração no painel da Meta.</p>
-          </div>
-        )}
-      </Card>
 
-      <Card className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
-        <div><h2 className="font-semibold">Rotacionar a chave do cofre</h2><p className="mt-1 max-w-2xl text-sm text-zinc-500">Gere outra chave, salve-a na Cloudflare como <code>SMARTZAP_VAULT_KEY_NEXT</code> e volte aqui. Durante a troca, novas gravações ficam bloqueadas. Depois, promova a chave temporária para <code>SMARTZAP_VAULT_KEY</code>, remova a temporária e finalize.</p></div>
-        {data.vault.rotationStatus === "awaiting_promotion" ? (
-          <Button type="button" variant="secondary" loading={finalizeVault.isPending} onClick={() => finalizeVault.mutate()}>Finalizar promoção</Button>
-        ) : data.vault.rotationStatus === "rotating" ? (
-          <Button type="button" variant="secondary" loading={recoverVault.isPending} onClick={() => recoverVault.mutate()}>Recuperar rotação interrompida</Button>
-        ) : (
-          <Button type="button" variant="secondary" loading={rotateVault.isPending} disabled={!data.vault.rotationReady || data.vault.rotationStatus !== "idle"} onClick={() => rotateVault.mutate()}>Rotacionar cofre</Button>
+        {activeStep === "complete" && (
+          <Card className="border-primary-400/25 bg-primary-400/[0.04] p-6 text-center sm:p-9" id="setup-complete">
+            <span className="mx-auto flex size-14 items-center justify-center rounded-full border border-primary-400/25 bg-primary-400/10 text-primary-400">
+              <CheckCircle2 size={30} aria-hidden="true" />
+            </span>
+            <h2 className="mt-5 text-2xl font-semibold tracking-tight text-zinc-50">Seu SmartZap está pronto</h2>
+            <p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-zinc-400">
+              Sua conta, seus modelos de mensagem e um envio real foram confirmados. Ao continuar, o painel completo será liberado.
+            </p>
+            {completeProblem && <div className="mt-5 text-left"><InlineNotice title="Não foi possível finalizar" tone="error">Tente novamente. Seu progresso foi preservado.</InlineNotice></div>}
+            <Button type="button" loading={complete.isPending} onClick={() => complete.mutate()} className="mt-6 w-full sm:w-auto">Abrir SmartZap</Button>
+          </Card>
         )}
-      </Card>
+      </section>
 
-      <Card className="p-5 sm:p-6" id="setup-templates">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-start gap-3"><StepIcon ready={templatesCheck?.status === "passed"} /><div><h2 className="font-semibold">2. Sincronizar templates</h2><p className="mt-1 text-sm text-zinc-500">{data.templates.approved} aprovado(s) disponíveis.</p></div></div>
-          <Button type="button" variant="secondary" loading={sync.isPending} disabled={metaCheck?.status !== "passed"} onClick={() => sync.mutate()}><RefreshCw size={16} aria-hidden="true" /> Sincronizar templates</Button>
-        </div>
-        {templateProblem && (
-          <InlineNotice title="Nenhum template aprovado foi encontrado" tone="error">
-            {templateProblem} Confirme na Meta se existe um template aprovado nesta WABA e sincronize novamente.
-          </InlineNotice>
-        )}
-        {templatesCheck?.status === "passed" && (
-          <InlineNotice title="Templates prontos" tone="success">{templatesCheck.detail || "Os templates aprovados já estão disponíveis no SmartZap."}</InlineNotice>
-        )}
-      </Card>
-
-      <Card className="p-5 sm:p-6" id="setup-message">
-        <div className="mb-5 flex items-start gap-3"><StepIcon ready={messageCheck?.status === "passed"} /><div><h2 className="font-semibold">3. Confirmar uma mensagem real</h2><p className="mt-1 text-sm text-zinc-500">Use somente um número que autorizou este teste. Depois, abra a mensagem recebida no WhatsApp.</p></div></div>
-        <div className="grid gap-4 sm:grid-cols-3">
-          <label className="text-sm text-zinc-400">Telefone autorizado<input className={`${inputClass} mt-2`} placeholder="+55…" value={test.phone} onChange={(event) => setTest((current) => ({ ...current, phone: event.target.value }))} /></label>
-          <label className="text-sm text-zinc-400">Template<input className={`${inputClass} mt-2`} value={test.templateName} onChange={(event) => setTest((current) => ({ ...current, templateName: event.target.value }))} /></label>
-          <label className="text-sm text-zinc-400">Idioma<input className={`${inputClass} mt-2`} value={test.language} onChange={(event) => setTest((current) => ({ ...current, language: event.target.value }))} /></label>
-        </div>
-        <label className="mt-4 flex gap-3 text-sm text-zinc-300"><input type="checkbox" checked={test.authorized} onChange={(event) => setTest((current) => ({ ...current, authorized: event.target.checked }))} /> Confirmo que este número autorizou a mensagem de teste.</label>
-        <div className="mt-5 flex flex-wrap gap-3"><Button type="button" disabled={!test.authorized || templatesCheck?.status !== "passed"} loading={send.isPending} onClick={() => send.mutate()}><Send size={16} aria-hidden="true" /> Enviar mensagem de teste</Button></div>
-        {messageProblem && (
-          <InlineNotice title="A mensagem de teste falhou" tone="error">{messageProblem} Revise o número, o template e a conexão com a Meta antes de tentar novamente.</InlineNotice>
-        )}
-        {messageCheck?.status === "pending" && (
-          <InlineNotice title="Aguardando a confirmação do WhatsApp" tone="warning">
-            Abra a mensagem no telefone autorizado. Esta tela verifica automaticamente, a cada 3 segundos, as confirmações de envio, entrega e leitura.
-          </InlineNotice>
-        )}
-        {messageCheck?.status === "passed" && (
-          <InlineNotice title="Mensagem confirmada" tone="success">Envio, entrega e leitura foram confirmados automaticamente pelo webhook e pela fila.</InlineNotice>
-        )}
-      </Card>
-
-      <Card className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
-        <div><h2 className="font-semibold">Liberar o SmartZap</h2><p className="mt-1 text-sm text-zinc-500">A liberação só acontece quando infraestrutura, cofre, Meta, templates e mensagem real estiverem confirmados.</p></div>
-        <Button type="button" loading={complete.isPending} disabled={data.complete || !coreReady} onClick={() => complete.mutate()}>{data.complete ? "SmartZap liberado" : "Concluir configuração"}</Button>
-        {completeProblem && <PageError message={completeProblem} />}
-      </Card>
     </div>
   );
 }

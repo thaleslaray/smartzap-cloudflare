@@ -417,7 +417,11 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
           callbackUrl: callback.url,
           verifyToken: credentials.verifyToken,
         });
-      } else if (callback.target) {
+      } else if (callback.target || requestedScope === "overrides") {
+        // A restauração precisa usar as credenciais do próprio ambiente de
+        // destino. Sem target, a URL continua sendo a URL configurada e não
+        // aceita entrada arbitrária do cliente; o escopo apenas escolhe os
+        // overrides de maior precedência (WABA e número) em vez do App.
         await configureMetaWabaWebhookOverride({
           version: credentials.graphVersion,
           wabaId: credentials.wabaId,
@@ -446,11 +450,11 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
         ok: true,
         callbackUrl: callback.target && requestedScope === "app"
           ? probe.appWebhookCallbackUrl ?? callback.url
-          : callback.target
+          : callback.target || requestedScope === "overrides"
             ? probe.phoneWebhookCallbackUrl ?? callback.url
             : probe.appWebhookCallbackUrl ?? callback.url,
         qaCallbackTarget: callback.target,
-        qaCallbackScope: callback.target ? requestedScope ?? "overrides" : "app",
+        qaCallbackScope: requestedScope ?? (callback.target ? "overrides" : "app"),
         fields: probe.appWebhookFields,
         flowsSubscribed: probe.appWebhookFields.includes("flows"),
       });
