@@ -124,6 +124,24 @@ export interface InstallSecrets {
   vaultKey: string;
 }
 
+export type InstallProgressStage =
+  | "starting"
+  | "database"
+  | "storage"
+  | "processing"
+  | "schema"
+  | "application"
+  | "automation"
+  | "operations"
+  | "verification";
+
+export interface InstallProgressEvent {
+  type: "progress";
+  stage: InstallProgressStage;
+  percent: number;
+  message: string;
+}
+
 export interface CreatedResource {
   kind: PlanItem["kind"];
   name: string;

@@ -5,6 +5,7 @@ import type {
   CreatedResource,
   InstallationRecord,
   InstallPlan,
+  InstallProgressEvent,
   InstallSecrets,
   ProvisionerEnv,
   SmartZapReleaseManifest,
@@ -38,12 +39,17 @@ export async function executeInstallation(input: {
   release: SmartZapReleaseManifest;
   manifestUrl: URL;
   secrets: InstallSecrets;
+  onProgress?: (event: InstallProgressEvent) => void | Promise<void>;
 }): Promise<InstallResult> {
   validateSecrets(input.secrets);
+  await progress(input, "starting", 4, "Preparando a instalação");
   const repository = new InstallationRepository(input.env);
   const api = new CloudflareApi(input.accessToken, input.accountId, input.env.RELEASES);
   let installation = await repository.find(input.accountId, input.prefix);
-  if (installation?.status === "complete") return completedResult(api, installation, true);
+  if (installation?.status === "complete") {
+    await progress(input, "verification", 100, "Instalação já concluída");
+    return completedResult(api, installation, true);
+  }
 
   const previousProgress = installation ? parseProgress(installation.progress_json) : [];
   const plan = await buildPlan(api, input.accountId, input.prefix, input.release, previousProgress);
@@ -55,9 +61,13 @@ export async function executeInstallation(input: {
   const createdThisAttempt: CreatedResource[] = [];
   try {
     const databaseId = await ensureD1(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    await progress(input, "database", 15, "Preparando seus dados");
     await ensureR2(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    await progress(input, "storage", 24, "Preparando arquivos e mídias");
     const queues = await ensureQueues(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    await progress(input, "processing", 38, "Preparando o processamento seguro");
     await initializeDatabase(api, databaseId, input.release);
+    await progress(input, "schema", 50, "Organizando a estrutura inicial");
 
     const assetsJwt = await api.uploadAssets(plan.names.worker, input.manifestUrl, input.release.assets);
     const workerWasOwned = previousProgress.some((item) => item.kind === "worker" && item.name === plan.names.worker);
@@ -70,6 +80,7 @@ export async function executeInstallation(input: {
       assetsJwt,
     });
     if (!workerWasOwned) await record(repository, installation.id, leaseToken, { kind: "worker", name: plan.names.worker }, createdThisAttempt);
+    await progress(input, "application", 64, "Publicando o SmartZap");
 
     // O primeiro deploy registra as classes de Workflow no script. Só depois
     // disso a API aceita criar/atualizar as definições que apontam para elas.
@@ -91,6 +102,7 @@ export async function executeInstallation(input: {
       assetsJwt: reboundAssetsJwt,
       includeMigrations: false,
     });
+    await progress(input, "automation", 78, "Ativando as automações");
     await configureConsumers(api, plan, queues);
     await api.configureCron(plan.names.worker);
     await api.queryD1(databaseId, `
@@ -99,6 +111,8 @@ export async function executeInstallation(input: {
       ON CONFLICT(id) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at
     `);
     await api.enableSubdomain(plan.names.worker);
+    await progress(input, "operations", 91, "Concluindo os últimos ajustes");
+    await progress(input, "verification", 96, "Confirmando se tudo ficou pronto");
     await api.verifyDeployedSetupWorkflow(plan.names.worker, input.secrets.masterPassword);
     await repository.complete(installation.id, leaseToken);
     return completedResult(api, { ...installation, status: "complete" }, resumed);
@@ -114,6 +128,15 @@ export async function executeInstallation(input: {
     );
     throw error;
   }
+}
+
+async function progress(
+  input: { onProgress?: (event: InstallProgressEvent) => void | Promise<void> },
+  stage: InstallProgressEvent["stage"],
+  percent: number,
+  message: string,
+): Promise<void> {
+  await input.onProgress?.({ type: "progress", stage, percent, message });
 }
 
 async function ensureD1(

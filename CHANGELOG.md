@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.0-rc.59] - 2026-08-28
+
+- Exibe o andamento real da instalação rápida enquanto os recursos são preparados,
+  sem parecer travada durante uma requisição longa.
+- Traduz a preparação para etapas compreensíveis e não expõe nomes internos de
+  Worker, D1, R2, Queues, Workflows, credenciais ou segredos.
+- Preserva a retomada idempotente pelo ledger quando a conexão é interrompida;
+  produção continua intocada até a homologação física desta candidata.
+
 ## 1.0.0-rc.58
 
 - Preserva o Dependabot no snapshot público e transforma sua presença em contrato obrigatório do empacotador reproduzível.

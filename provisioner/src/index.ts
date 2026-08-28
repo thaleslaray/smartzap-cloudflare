@@ -13,7 +13,7 @@ import {
   selectAccount,
   storeOAuthTokens,
 } from "./session";
-import type { ProvisionerEnv } from "./types";
+import type { InstallProgressEvent, ProvisionerEnv } from "./types";
 import { forkInstallerHtml, installationChooserHtml } from "./fork-ui";
 import { installerHtml } from "./ui";
 import provisionerGuideMarkdown from "../../docs/GUIA-PROVISIONADOR-CLOUDFLARE-POR-PRODUTO.md";
@@ -177,23 +177,55 @@ async function install(request: Request, env: ProvisionerEnv): Promise<Response>
   const tokens = await getOAuthTokens(env, session);
   const body = await request.json() as { prefix?: string; masterPassword?: string; vaultKey?: string };
   const release = await loadRelease(env);
-  const result = await executeInstallation({
-    env,
-    sessionId: session.id,
-    accountId: session.account_id!,
-    accessToken: tokens.accessToken,
-    prefix: String(body.prefix || ""),
-    release: release.manifest,
-    manifestUrl: release.url,
-    secrets: { masterPassword: String(body.masterPassword || ""), vaultKey: String(body.vaultKey || "") },
+  const encoder = new TextEncoder();
+  const stream = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = stream.writable.getWriter();
+  let connected = true;
+  const send = async (event: InstallProgressEvent | { type: "complete"; result: unknown } | { type: "error"; error: string; code?: string }) => {
+    if (!connected) return;
+    try {
+      await writer.write(encoder.encode(`${JSON.stringify(event)}\n`));
+    } catch {
+      // A instalação pode ser retomada pelo ledger mesmo se o navegador
+      // desconectar. A perda da tela nunca deve transformar uma execução
+      // válida em rollback.
+      connected = false;
+    }
+  };
+
+  void (async () => {
+    try {
+      const result = await executeInstallation({
+        env,
+        sessionId: session.id,
+        accountId: session.account_id!,
+        accessToken: tokens.accessToken,
+        prefix: String(body.prefix || ""),
+        release: release.manifest,
+        manifestUrl: release.url,
+        secrets: { masterPassword: String(body.masterPassword || ""), vaultKey: String(body.vaultKey || "") },
+        onProgress: send,
+      });
+      const authorizationReleased = await revokeOAuthToken(tokens.accessToken).then(() => true).catch(() => false);
+      await revokeSession(env, session.id);
+      await send({ type: "complete", result: { ...result, authorizationReleased } });
+    } catch (error) {
+      await send({ type: "error", ...publicError(error) });
+    } finally {
+      // Em falhas, preserve a autorização para o usuário corrigir e retomar
+      // a mesma instalação sem repetir o OAuth.
+      await writer.close().catch(() => undefined);
+    }
+  })();
+
+  return new Response(stream.readable, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
-  const authorizationReleased = await revokeOAuthToken(tokens.accessToken).then(() => true).catch(() => false);
-  await revokeSession(env, session.id);
-  return json(
-    { ...result, authorizationReleased },
-    200,
-    { "Set-Cookie": clearSessionCookie(env.PUBLIC_ORIGIN.startsWith("https://"), publicBasePath(env)) },
-  );
 }
 
 async function disconnect(request: Request, env: ProvisionerEnv): Promise<Response> {

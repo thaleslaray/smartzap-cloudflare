@@ -464,9 +464,25 @@ describe("interface de instalação", () => {
     expect(html).toContain('href="./oauth/start"');
     expect(html).toContain('json(API_BASE+"api/session")');
     expect(html).toContain('json(API_BASE+"api/plan"');
-    expect(html).toContain('json(API_BASE+"api/install"');
+    expect(html).toContain('fetch(API_BASE+"api/install"');
+    expect(html).toContain("response.body.getReader()");
     expect(sessionCookie("sessao", true, "/smartzap")).toContain("Path=/smartzap;");
     expect(clearSessionCookie(true, "/smartzap")).toContain("Path=/smartzap;");
+  });
+
+  it("acompanha instalações longas sem aparentar congelamento nem expor nomes internos", () => {
+    const html = installerHtml();
+    expect(html).toContain('id="install-progress"');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow');
+    expect(html).toContain('event.type==="progress"');
+    expect(html).toContain('event.type==="complete"');
+    expect(html).toContain('event.type==="error"');
+    expect(html).toContain("Aplicativo");
+    expect(html).toContain("Processamento seguro");
+    expect(html).not.toContain("Provisionando recursos. Não feche esta página");
+    expect(html).not.toContain('item.kind+" · "+item.name');
+    expect(html).not.toContain("SMARTZAP_VAULT_KEY=");
   });
 
   it("explica a ativação obrigatória do R2 e oferece retomada na conta correta", () => {
