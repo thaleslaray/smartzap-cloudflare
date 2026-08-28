@@ -8,6 +8,7 @@ import { forkInstallerHtml, installationChooserHtml } from "../provisioner/src/f
 import { installerHtml } from "../provisioner/src/ui";
 import provisionerWorker, { publicError } from "../provisioner/src/index";
 import { initializeDatabase, planInstallation } from "../provisioner/src/engine";
+import { InstallationLeaseError, InstallationRepository } from "../provisioner/src/repository";
 import { cleanupExpiredOAuthSessions, clearSessionCookie, sessionCookie } from "../provisioner/src/session";
 
 const release: SmartZapReleaseManifest = {
@@ -78,6 +79,54 @@ describe("cofre do provisionador", () => {
 });
 
 describe("plano idempotente", () => {
+  it("retoma uma instalação abandonada após um minuto sem liberar concorrência ativa", async () => {
+    const statements: string[] = [];
+    const env = {
+      PROVISIONER_DB: {
+        prepare: (sql: string) => {
+          statements.push(sql);
+          return {
+            bind: () => ({ run: async () => ({ meta: { changes: 1 } }) }),
+          };
+        },
+      },
+    } as unknown as ProvisionerEnv;
+    const repository = new InstallationRepository(env);
+    const token = await repository.start("install-1", "session-2", {
+      accountId: "account",
+      releaseVersion: "test",
+      safe: true,
+      names: { prefix: "smartzap-12ab34cd" },
+      items: [],
+    } as never);
+    expect(token).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(statements[0]).toContain("updated_at <= datetime('now', '-60 seconds')");
+    await expect(repository.heartbeat("install-1", token)).resolves.toBeUndefined();
+    expect(statements.some((sql) => sql.includes("status = 'running'") && sql.includes("lease_expires_at"))).toBe(true);
+  });
+
+  it("recusa retomada enquanto a execução anterior mantém o heartbeat", async () => {
+    const env = {
+      PROVISIONER_DB: {
+        prepare: (sql: string) => ({
+          bind: () => ({ run: async () => ({ meta: { changes: sql.includes("INSERT INTO provisioner_events") ? 1 : 0 } }) }),
+        }),
+      },
+    } as unknown as ProvisionerEnv;
+    const repository = new InstallationRepository(env);
+    await expect(repository.start("install-1", "session-2", {
+      accountId: "account",
+      releaseVersion: "test",
+      safe: true,
+      names: { prefix: "smartzap-12ab34cd" },
+      items: [],
+    } as never)).rejects.toEqual(expect.objectContaining({
+      name: "InstallationLeaseError",
+      message: expect.stringContaining("Aguarde até um minuto"),
+    }));
+    await expect(repository.heartbeat("install-1", "lease-antigo")).rejects.toBeInstanceOf(InstallationLeaseError);
+  });
+
   it("deriva todos os nomes de um prefixo aleatório e rejeita nomes livres", () => {
     const names = deriveNames("smartzap-12ab34cd");
     expect(names.worker).toBe("smartzap-12ab34cd");
