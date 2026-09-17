@@ -21,6 +21,7 @@ import {
   sweepConversionOutbox,
   type ConversionQueueEvent,
 } from "./queue/conversion-consumer";
+import { reconcileAiModelCatalog } from "./ai/model-catalog";
 
 const app = createApp();
 
@@ -70,12 +71,19 @@ export async function processAutomationMessages(
   handler: (
     events: AutomationQueueEvent[],
     env: Env,
-  ) => Promise<void> = handleAutomationBatch,
+  ) => Promise<import("./ai/automation").AutomationEventResult[] | void> = handleAutomationBatch,
 ): Promise<void> {
   for (const message of messages) {
     try {
-      await handler([message.body], env);
-      message.ack();
+      const results = await handler([message.body], env);
+      const result = results?.[0];
+      if (result?.disposition === "retry") {
+        const delaySeconds = Math.min(
+          300,
+          5 * 2 ** Math.max(0, message.attempts - 1),
+        );
+        message.retry({ delaySeconds });
+      } else message.ack();
     } catch (error) {
       const delaySeconds = Math.min(
         300,
@@ -158,6 +166,20 @@ export default {
   },
   async scheduled(_event, env) {
     await settingsDb(env.DB).set("cron_last_run", new Date().toISOString());
+    try {
+      const catalog = await reconcileAiModelCatalog(env);
+      console.log(JSON.stringify({
+        level: "info",
+        msg: "catálogo OpenAI curado reconciliado pelo manifesto da release",
+        ...catalog,
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        level: "warn",
+        msg: "catálogo de modelos de IA não reconciliado",
+        error: redactOperationalDetail(error instanceof Error ? error.message : error),
+      }));
+    }
     await ensureStatusEventReconciliationSchema(env.DB);
     const statusReconciliation = await reconcilePendingStatusEvents(env.DB);
     const fixed = await reconcileCampaignCounters(env.DB);

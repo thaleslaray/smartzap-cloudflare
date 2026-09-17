@@ -1,17 +1,14 @@
 import { settingsDb } from "../db/settings";
 
-const REQUIRED_DELIVERY_STATUSES = ["sent", "delivered", "read"] as const;
-
 export type SetupDeliveryEvidence = {
   passed: boolean;
   statuses: string[];
 };
 
 export function hasCompleteSetupDeliveryEvidence(statuses: string[]): boolean {
-  // A Meta pode entregar callbacks fora de ordem. O estado do ciclo é
-  // monotônico, mas a ordem de chegada na Queue não é uma garantia de contrato.
-  const observed = new Set(statuses);
-  return REQUIRED_DELIVERY_STATUSES.every((status) => observed.has(status));
+  // Leitura pode estar desativada; read também comprova entrega quando
+  // a Meta omite delivered. Aceite/sent isolado não comprova entrega.
+  return statuses.includes("delivered") || statuses.includes("read");
 }
 
 /**
@@ -42,12 +39,14 @@ export async function reconcileSetupMessageDelivery(
          VALUES('real_message','passed',?1,datetime('now'))
          ON CONFLICT(id) DO UPDATE SET
            status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at`,
-      ).bind("sent → delivered → read confirmado automaticamente pelo webhook e Queue"),
+      ).bind(statuses.includes("read")
+        ? "Mensagem entregue e leitura confirmada automaticamente pelo webhook"
+        : "Mensagem entregue; leitura não confirmada (opcional)"),
       db.prepare(
         `UPDATE setup_installation
-         SET status='configuring',last_step='real_message_read',last_error=NULL,
+         SET status='configuring',last_step='real_message_delivered',last_error=NULL,
              revision=revision+1,updated_at=datetime('now')
-         WHERE id=1 AND (last_step<>'real_message_read' OR status<>'configuring' OR last_error IS NOT NULL)`,
+         WHERE id=1 AND status<>'ready' AND (last_step<>'real_message_delivered' OR status<>'configuring' OR last_error IS NOT NULL)`,
       ),
     ]);
   }

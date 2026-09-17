@@ -86,7 +86,9 @@ export async function probeMeta(creds: Credentials): Promise<MetaProbe> {
     if (!health.webhookSubscribed) {
       return completedProbe(health, 'O app configurado não está inscrito nos webhooks desta WABA.')
     }
-    if (!health.webhookCallbackMatches) {
+    // O override do telefone tem precedência sobre o callback da WABA.
+    // Preservar callbacks compartilhados quando este telefone já está isolado.
+    if (!health.webhookCallbackMatches && health.phoneWebhookCallbackUrl !== creds.callbackUrl) {
       return completedProbe(health, 'Override de callback da WABA não aponta para o Worker esperado.')
     }
     return completedProbe(health, null)

@@ -1,10 +1,11 @@
 import { CloudflareApi } from "./cloudflare-api";
 import { buildPlan, queueNames } from "./plan";
-import { InstallationRepository, parseProgress } from "./repository";
+import { InstallationLeaseError, InstallationRepository, parseProgress } from "./repository";
 import type {
   CreatedResource,
   InstallationRecord,
   InstallPlan,
+  InstallProgressEvent,
   InstallSecrets,
   ProvisionerEnv,
   SmartZapReleaseManifest,
@@ -38,12 +39,17 @@ export async function executeInstallation(input: {
   release: SmartZapReleaseManifest;
   manifestUrl: URL;
   secrets: InstallSecrets;
+  onProgress?: (event: InstallProgressEvent) => void | Promise<void>;
 }): Promise<InstallResult> {
   validateSecrets(input.secrets);
+  await progress(input, "starting", 4, "Preparando a instalação");
   const repository = new InstallationRepository(input.env);
   const api = new CloudflareApi(input.accessToken, input.accountId, input.env.RELEASES);
   let installation = await repository.find(input.accountId, input.prefix);
-  if (installation?.status === "complete") return completedResult(api, installation, true);
+  if (installation?.status === "complete") {
+    await progress(input, "verification", 100, "Instalação já concluída");
+    return completedResult(api, installation, true);
+  }
 
   const previousProgress = installation ? parseProgress(installation.progress_json) : [];
   const plan = await buildPlan(api, input.accountId, input.prefix, input.release, previousProgress);
@@ -53,12 +59,29 @@ export async function executeInstallation(input: {
   const resumed = previousProgress.length > 0;
   const leaseToken = await repository.start(installation.id, input.sessionId, plan);
   const createdThisAttempt: CreatedResource[] = [];
+  let heartbeatError: InstallationLeaseError | null = null;
+  const heartbeatTimer = setInterval(() => {
+    void repository.heartbeat(installation!.id, leaseToken).catch((error) => {
+      heartbeatError = error instanceof InstallationLeaseError ? error : new InstallationLeaseError();
+    });
+  }, 10_000);
+  const assertLease = async (): Promise<void> => {
+    if (heartbeatError) throw heartbeatError;
+    await repository.heartbeat(installation!.id, leaseToken);
+  };
   try {
+    await assertLease();
     const databaseId = await ensureD1(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    await progress(input, "database", 15, "Preparando seus dados");
     await ensureR2(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    await progress(input, "storage", 24, "Preparando arquivos e mídias");
     const queues = await ensureQueues(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    await progress(input, "processing", 38, "Preparando o processamento seguro");
+    await assertLease();
     await initializeDatabase(api, databaseId, input.release);
+    await progress(input, "schema", 50, "Organizando a estrutura inicial");
 
+    await assertLease();
     const assetsJwt = await api.uploadAssets(plan.names.worker, input.manifestUrl, input.release.assets);
     const workerWasOwned = previousProgress.some((item) => item.kind === "worker" && item.name === plan.names.worker);
     await api.uploadAndDeployWorker({
@@ -70,19 +93,51 @@ export async function executeInstallation(input: {
       assetsJwt,
     });
     if (!workerWasOwned) await record(repository, installation.id, leaseToken, { kind: "worker", name: plan.names.worker }, createdThisAttempt);
+    await progress(input, "application", 64, "Publicando o SmartZap");
 
+    // O primeiro deploy registra as classes de Workflow no script. Só depois
+    // disso a API aceita criar/atualizar as definições que apontam para elas.
+    // Refaça o deploy após o upsert para que a versão ativa seja gravada com
+    // bindings resolvidos para os Workflows definitivos. Sem esta segunda
+    // publicação, a Cloudflare pode listar os recursos no painel, mas
+    // env.SETUP_WF.create() não cria nenhuma instância.
+    await assertLease();
     await ensureWorkflows(api, repository, installation.id, leaseToken, plan, previousProgress, createdThisAttempt);
+    // O JWT de conclusão retornado pela sessão de upload de assets é de uso
+    // único. O segundo deploy precisa abrir outra sessão, mesmo quando todos
+    // os blobs já existem e a Cloudflare devolve zero buckets para upload.
+    await assertLease();
+    const reboundAssetsJwt = await api.uploadAssets(plan.names.worker, input.manifestUrl, input.release.assets);
+    await api.uploadAndDeployWorker({
+      names: plan.names,
+      release: input.release,
+      manifestUrl: input.manifestUrl,
+      databaseId,
+      secrets: input.secrets,
+      assetsJwt: reboundAssetsJwt,
+      includeMigrations: false,
+    });
+    await progress(input, "automation", 78, "Ativando as automações");
+    await assertLease();
     await configureConsumers(api, plan, queues);
+    await assertLease();
     await api.configureCron(plan.names.worker);
     await api.queryD1(databaseId, `
       INSERT INTO setup_checks(id,status,detail,checked_at)
       VALUES('cron_config','passed','Cron */15 * * * * confirmado pela API Cloudflare',CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=excluded.checked_at
     `);
+    await assertLease();
     await api.enableSubdomain(plan.names.worker);
+    await progress(input, "operations", 91, "Concluindo os últimos ajustes");
+    await progress(input, "verification", 96, "Confirmando se tudo ficou pronto");
+    await assertLease();
+    await api.verifyDeployedSetupWorkflow(plan.names.worker, input.secrets.masterPassword);
     await repository.complete(installation.id, leaseToken);
     return completedResult(api, { ...installation, status: "complete" }, resumed);
   } catch (error) {
+    if (heartbeatError) throw heartbeatError;
+    if (error instanceof InstallationLeaseError) throw error;
     const remainingFromAttempt = await api.rollback(createdThisAttempt);
     const remaining = [...previousProgress, ...remainingFromAttempt];
     await repository.fail(
@@ -93,7 +148,18 @@ export async function executeInstallation(input: {
       remaining,
     );
     throw error;
+  } finally {
+    clearInterval(heartbeatTimer);
   }
+}
+
+async function progress(
+  input: { onProgress?: (event: InstallProgressEvent) => void | Promise<void> },
+  stage: InstallProgressEvent["stage"],
+  percent: number,
+  message: string,
+): Promise<void> {
+  await input.onProgress?.({ type: "progress", stage, percent, message });
 }
 
 async function ensureD1(
@@ -105,6 +171,7 @@ async function ensureD1(
   previous: CreatedResource[],
   attempt: CreatedResource[],
 ): Promise<string> {
+  await repository.heartbeat(installationId, leaseToken);
   const owned = previous.find((item) => item.kind === "d1" && item.name === plan.names.database);
   if (owned?.id) return owned.id;
   const created = await api.createD1(plan.names.database);
@@ -121,6 +188,7 @@ async function ensureR2(
   previous: CreatedResource[],
   attempt: CreatedResource[],
 ): Promise<void> {
+  await repository.heartbeat(installationId, leaseToken);
   if (previous.some((item) => item.kind === "r2" && item.name === plan.names.media)) return;
   await api.createR2(plan.names.media);
   await record(repository, installationId, leaseToken, { kind: "r2", name: plan.names.media }, attempt);
@@ -137,6 +205,7 @@ async function ensureQueues(
 ): Promise<Map<string, string>> {
   const ids = new Map<string, string>();
   for (const name of queueNames(plan.names)) {
+    await repository.heartbeat(installationId, leaseToken);
     const owned = previous.find((item) => item.kind === "queue" && item.name === name);
     if (owned?.id) {
       ids.set(name, owned.id);
@@ -163,6 +232,7 @@ async function ensureWorkflows(
     [plan.names.setupWorkflow, "SetupHealthWorkflow"],
   ] as const;
   for (const [name, className] of definitions) {
+    await repository.heartbeat(installationId, leaseToken);
     await api.upsertWorkflow(name, plan.names.worker, className);
     if (!previous.some((item) => item.kind === "workflow" && item.name === name))
       await record(repository, installationId, leaseToken, { kind: "workflow", name }, attempt);
@@ -203,6 +273,7 @@ export async function initializeDatabase(api: CloudflareApi, databaseId: string,
         sql: "INSERT INTO smartzap_install_migrations(name,sha256) VALUES (?, ?)",
         params: [release.baseline.name, release.baseline.statementsSha256],
       },
+      ...releaseMetadataStatements(release),
     ]);
   } else {
     const existing = await api.queryD1(
@@ -226,6 +297,38 @@ export async function initializeDatabase(api: CloudflareApi, databaseId: string,
       { sql: "INSERT INTO smartzap_install_migrations (name, sha256) VALUES (?, ?)", params: [migration.name, migration.statementsSha256] },
     ]);
   }
+  if (ledgerExists)
+    await api.batchD1(databaseId, releaseMetadataStatements(release));
+}
+
+function releaseMetadataStatements(release: SmartZapReleaseManifest): Array<{ sql: string; params?: unknown[] }> {
+  return [
+    {
+      sql: `CREATE TABLE IF NOT EXISTS smartzap_release_metadata (
+        id TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        schema_version TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        baseline_sha256 TEXT NOT NULL,
+        installed_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
+    },
+    {
+      sql: `INSERT INTO smartzap_release_metadata
+        (id,version,commit_sha,schema_version,channel,baseline_sha256)
+        VALUES ('current',?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          version=excluded.version,
+          commit_sha=excluded.commit_sha,
+          schema_version=excluded.schema_version,
+          channel=excluded.channel,
+          baseline_sha256=excluded.baseline_sha256,
+          updated_at=datetime('now')`,
+      params: [release.version, release.commitSha, String(release.databaseSchemaVersion), release.channel, release.baseline.sha256],
+    },
+  ];
 }
 
 function extractFirstNumber(value: unknown, key: string): number {

@@ -566,7 +566,7 @@ function AgentEditor({
                   Configuração RAG
                 </p>
                 <p className="mt-0.5 text-xs text-zinc-500">
-                  Workers AI • similaridade {ragThreshold.toFixed(2)} • {ragMaxResults} fontes
+                  AI Search • similaridade {ragThreshold.toFixed(2)} • {ragMaxResults} fontes
                 </p>
               </div>
               <FileText className="h-4 w-4 text-primary-400 transition-transform group-open:rotate-90" />

@@ -1,7 +1,24 @@
 import { describe, expect, it, vi } from "vitest";
-import { generateFlowDefinition } from "../src/ai/flow-generator";
+import { generateFlowDefinition as generateFlowDefinitionRuntime } from "../src/ai/flow-generator";
 
-describe("geração de MiniApp com Workers AI", () => {
+const testExecution = vi.fn(async (env: Env) => ({
+    ai: env.AI,
+    config: {
+      enabled: env.AI_ENABLED === "true",
+      configured: Boolean(env.AI),
+      ready: env.AI_ENABLED === "true" && Boolean(env.AI),
+      model: "openai/gpt-5.6-sol",
+      gatewayId: "smartzap",
+      providerTimeoutMs: 30_000,
+    },
+    selection: {},
+  })) as never;
+const generateFlowDefinition = (
+  env: Parameters<typeof generateFlowDefinitionRuntime>[0],
+  prompt: string,
+) => generateFlowDefinitionRuntime(env, prompt, testExecution);
+
+describe("geração de MiniApp com OpenAI via AI Gateway", () => {
   it("valida e encadeia as telas retornadas pelo modelo pequeno", async () => {
     const run = vi.fn().mockResolvedValue({
       response: JSON.stringify({
@@ -40,8 +57,18 @@ describe("geração de MiniApp com Workers AI", () => {
       expect.objectContaining({ title: "Interesse", final: true, next: null }),
     );
     expect(run).toHaveBeenCalledWith(
-      "@cf/meta/llama-3.2-3b-instruct",
-      expect.objectContaining({ temperature: 0.2, max_tokens: 500 }),
+      "openai/gpt-5.6-sol",
+      expect.objectContaining({
+        temperature: 0.2,
+        max_tokens: 500,
+        response_format: {
+          type: "json_schema",
+          json_schema: expect.objectContaining({
+            name: "smartzap_flow_definition",
+            strict: true,
+          }),
+        },
+      }),
       expect.objectContaining({
         gateway: expect.objectContaining({ collectLog: false }),
       }),
@@ -76,7 +103,7 @@ describe("geração de MiniApp com Workers AI", () => {
     });
   });
 
-  it("adapta geração estruturada para o contrato Chat Completions atual", async () => {
+  it("mantém a geração estruturada na seleção OpenAI homologada", async () => {
     const run = vi.fn().mockResolvedValue({
       choices: [{
         message: {
@@ -103,12 +130,13 @@ describe("geração de MiniApp com Workers AI", () => {
       screens: [expect.objectContaining({ title: "Cadastro", final: true })],
     });
     expect(run).toHaveBeenCalledWith(
-      "@cf/zai-org/glm-4.7-flash",
+      "openai/gpt-5.6-sol",
+      expect.objectContaining({ max_tokens: 500, temperature: 0.2 }),
       expect.objectContaining({
-        max_completion_tokens: 756,
-        reasoning_effort: "low",
+        gateway: expect.objectContaining({
+          metadata: expect.objectContaining({ feature: "flow-generator" }),
+        }),
       }),
-      expect.any(Object),
     );
   });
 

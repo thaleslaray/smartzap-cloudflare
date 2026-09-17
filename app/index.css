@@ -831,7 +831,7 @@ html[data-theme="light"] select option {
 .legacy-primary-action {
   border-color: rgba(110, 231, 183, 0.22);
   background: #047857;
-  color: #ffffff;
+  color: #ffffff !important;
   box-shadow: none;
 }
 
@@ -931,4 +931,23 @@ html[data-theme="light"] select option {
   .legacy-app .dashboard-signal-stack { grid-template-columns: 1fr; }
   .legacy-app .dashboard-hero-card__summary { gap: 1rem; }
   .legacy-app .dashboard-hero-card__footer { align-items: flex-start; flex-direction: column; }
+}
+
+@keyframes setup-step-enter {
+  from {
+    transform: translateY(8px);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+.setup-step-enter {
+  animation: setup-step-enter 220ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .setup-step-enter {
+    animation: none;
+  }
 }

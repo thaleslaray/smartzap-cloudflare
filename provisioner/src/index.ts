@@ -13,7 +13,7 @@ import {
   selectAccount,
   storeOAuthTokens,
 } from "./session";
-import type { ProvisionerEnv } from "./types";
+import type { InstallProgressEvent, ProvisionerEnv } from "./types";
 import { forkInstallerHtml, installationChooserHtml } from "./fork-ui";
 import { installerHtml } from "./ui";
 import provisionerGuideMarkdown from "../../docs/GUIA-PROVISIONADOR-CLOUDFLARE-POR-PRODUTO.md";
@@ -23,13 +23,18 @@ const provisionerWorker = {
     try {
       const url = new URL(request.url);
       const basePath = publicBasePath(env);
-      if (request.method === "GET" && url.pathname === "/") return html(portalHtml(basePath));
+      // A rota pública /smartzap/* chega a este Worker com o prefixo removido.
+      // Portanto, a raiz deste Worker é a entrada do SmartZap, não um portal
+      // genérico. Isso também torna a URL direta do Worker funcional.
+      if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/") {
+        return html(installationChooserHtml(), request.method === "HEAD");
+      }
       if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/guia.md") {
         return markdown(provisionerGuideMarkdown, request.method === "HEAD");
       }
-      if (request.method === "GET" && url.pathname === basePath) return Response.redirect(`${publicBaseUrl(env)}/`, 308);
+      if ((request.method === "GET" || request.method === "HEAD") && url.pathname === basePath) return Response.redirect(`${publicBaseUrl(env)}/`, 308);
       const path = productPath(url.pathname, basePath);
-      if (request.method === "GET" && path === "/") return html(installationChooserHtml());
+      if ((request.method === "GET" || request.method === "HEAD") && path === "/") return html(installationChooserHtml(), request.method === "HEAD");
       if (request.method === "GET" && path === "/fork") return Response.redirect(`${publicBaseUrl(env)}/fork/`, 308);
       if (request.method === "GET" && path === "/fork/") return html(forkInstallerHtml());
       if (request.method === "GET" && path === "/quick") return Response.redirect(`${publicBaseUrl(env)}/quick/`, 308);
@@ -172,23 +177,55 @@ async function install(request: Request, env: ProvisionerEnv): Promise<Response>
   const tokens = await getOAuthTokens(env, session);
   const body = await request.json() as { prefix?: string; masterPassword?: string; vaultKey?: string };
   const release = await loadRelease(env);
-  const result = await executeInstallation({
-    env,
-    sessionId: session.id,
-    accountId: session.account_id!,
-    accessToken: tokens.accessToken,
-    prefix: String(body.prefix || ""),
-    release: release.manifest,
-    manifestUrl: release.url,
-    secrets: { masterPassword: String(body.masterPassword || ""), vaultKey: String(body.vaultKey || "") },
+  const encoder = new TextEncoder();
+  const stream = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = stream.writable.getWriter();
+  let connected = true;
+  const send = async (event: InstallProgressEvent | { type: "complete"; result: unknown } | { type: "error"; error: string; code?: string }) => {
+    if (!connected) return;
+    try {
+      await writer.write(encoder.encode(`${JSON.stringify(event)}\n`));
+    } catch {
+      // A instalação pode ser retomada pelo ledger mesmo se o navegador
+      // desconectar. A perda da tela nunca deve transformar uma execução
+      // válida em rollback.
+      connected = false;
+    }
+  };
+
+  void (async () => {
+    try {
+      const result = await executeInstallation({
+        env,
+        sessionId: session.id,
+        accountId: session.account_id!,
+        accessToken: tokens.accessToken,
+        prefix: String(body.prefix || ""),
+        release: release.manifest,
+        manifestUrl: release.url,
+        secrets: { masterPassword: String(body.masterPassword || ""), vaultKey: String(body.vaultKey || "") },
+        onProgress: send,
+      });
+      const authorizationReleased = await revokeOAuthToken(tokens.accessToken).then(() => true).catch(() => false);
+      await revokeSession(env, session.id);
+      await send({ type: "complete", result: { ...result, authorizationReleased } });
+    } catch (error) {
+      await send({ type: "error", ...publicError(error) });
+    } finally {
+      // Em falhas, preserve a autorização para o usuário corrigir e retomar
+      // a mesma instalação sem repetir o OAuth.
+      await writer.close().catch(() => undefined);
+    }
+  })();
+
+  return new Response(stream.readable, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
-  const authorizationReleased = await revokeOAuthToken(tokens.accessToken).then(() => true).catch(() => false);
-  await revokeSession(env, session.id);
-  return json(
-    { ...result, authorizationReleased },
-    200,
-    { "Set-Cookie": clearSessionCookie(env.PUBLIC_ORIGIN.startsWith("https://"), publicBasePath(env)) },
-  );
 }
 
 async function disconnect(request: Request, env: ProvisionerEnv): Promise<Response> {
@@ -226,13 +263,12 @@ function normalizePath(pathname: string): string {
 
 function productPath(pathname: string, basePath: string): string {
   if (!basePath) return pathname;
+  // O portal público encaminha /smartzap/* ao provisionador removendo o
+  // prefixo. Aceitamos tanto a chamada direta quanto a chamada já reescrita.
+  // As rotas continuam restritas pela tabela explícita no handler acima.
+  if (!pathname.startsWith(`${basePath}/`) && pathname !== basePath) return pathname;
   if (!pathname.startsWith(`${basePath}/`)) return "__outside_product__";
   return pathname.slice(basePath.length) || "/";
-}
-
-function portalHtml(basePath: string): string {
-  const smartzapPath = `${basePath || "/smartzap"}/`;
-  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>Instaladores · Escola de Automação</title><style>:root{font-family:Inter,system-ui,sans-serif;color:#f4f7f5;background:#08110e}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 80% 0,#123729,transparent 35%),#08110e}main{width:min(720px,calc(100% - 32px));padding:48px 0}.brand{color:#7ef2bb;font-size:.8rem;font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2.3rem,8vw,4.8rem);line-height:.95;letter-spacing:-.055em;margin:18px 0}p{color:#aab8b1;line-height:1.6}.card{display:flex;justify-content:space-between;align-items:center;gap:24px;margin-top:34px;padding:24px;border:1px solid #294139;border-radius:22px;background:#0f1b16}a{display:inline-flex;min-height:48px;align-items:center;padding:0 20px;border-radius:999px;background:#7ef2bb;color:#07120d;font-weight:800;text-decoration:none;white-space:nowrap}a:focus-visible{outline:3px solid white;outline-offset:4px}@media(max-width:560px){.card{align-items:flex-start;flex-direction:column}a{width:100%;justify-content:center}}</style></head><body><main><div class="brand">Escola de Automação</div><h1>Instaladores oficiais.</h1><p>Escolha o sistema que deseja instalar na sua própria infraestrutura Cloudflare.</p><section class="card"><div><strong>SmartZap</strong><p>WhatsApp, campanhas, Inbox, contatos e templates.</p></div><a href="${smartzapPath}">Instalar SmartZap →</a></section></main></body></html>`;
 }
 
 async function quickInstallerHtml(env: ProvisionerEnv): Promise<string> {
@@ -252,8 +288,8 @@ export function publicError(error: unknown): { error: string; code?: string } {
   return { error: safe };
 }
 
-function html(body: string): Response {
-  return new Response(body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'self'; connect-src 'self' https://api.github.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://dash.cloudflare.com" } });
+function html(body: string, head = false): Response {
+  return new Response(head ? null : body, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://dash.cloudflare.com" } });
 }
 
 function markdown(body: string, head = false): Response {

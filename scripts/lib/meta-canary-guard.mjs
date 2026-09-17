@@ -9,14 +9,5 @@ export function resolveMetaCanaryGuard(env = process.env) {
 
   return {
     maxRunsPerDay,
-    outsideWindowAuthorized: env.QA_META_ALLOW_OUTSIDE_WINDOW === "1",
   };
-}
-
-export function assertMetaCanaryWindow(hour, outsideWindowAuthorized) {
-  if (
-    (!Number.isInteger(hour) || hour < 9 || hour >= 20) &&
-    !outsideWindowAuthorized
-  )
-    throw new Error("Canário real permitido somente entre 09:00 e 20:00 BRT.");
 }

@@ -1,0 +1,46 @@
+{
+  "contractVersion": "smartzap-ai-contract/v1",
+  "scenarios": 6,
+  "attemptsPerScenario": 3,
+  "capabilities": [
+    "JSON_STRICT",
+    "TOOLS",
+    "REASONING",
+    "STREAMING"
+  ],
+  "fingerprints": {
+    "contract": "9bd517e81b5227e107b1b0eb60c360c699ef8d21ab09424ed85a2f93aec6d90f",
+    "corpus": "637c2b53f2d984028ae394e07af3669a265804cb936f65f132e4fec89c75318e",
+    "prompt": "9f38652f1af4b818e4231f631dbde0d80a11c1e33259926917f12efbe9c4bb37"
+  },
+  "fingerprintsByCapability": {
+    "JSON_STRICT": {
+      "contract": "9bd517e81b5227e107b1b0eb60c360c699ef8d21ab09424ed85a2f93aec6d90f",
+      "corpus": "a90c31f919b9bd9a9c87abc99b2f61586231659ffe10969dd794d44a21aaa75b",
+      "prompt": "9f38652f1af4b818e4231f631dbde0d80a11c1e33259926917f12efbe9c4bb37"
+    },
+    "TOOLS": {
+      "contract": "9bd517e81b5227e107b1b0eb60c360c699ef8d21ab09424ed85a2f93aec6d90f",
+      "corpus": "f909d25180b53eb3233d3dcff4b8bba9e37d75e1d30307c926903ba1bdba5ea7",
+      "prompt": "9f38652f1af4b818e4231f631dbde0d80a11c1e33259926917f12efbe9c4bb37"
+    },
+    "REASONING": {
+      "contract": "9bd517e81b5227e107b1b0eb60c360c699ef8d21ab09424ed85a2f93aec6d90f",
+      "corpus": "1417f4ea4883ae21083e3801c822d4d7169d0157cbf603251b18e0ab3c0682a3",
+      "prompt": "9f38652f1af4b818e4231f631dbde0d80a11c1e33259926917f12efbe9c4bb37"
+    },
+    "STREAMING": {
+      "contract": "9bd517e81b5227e107b1b0eb60c360c699ef8d21ab09424ed85a2f93aec6d90f",
+      "corpus": "1077bc14b242b03bb3bcc66c36ba7b61890cb9852379882e5b4637aca82c0ac5",
+      "prompt": "9f38652f1af4b818e4231f631dbde0d80a11c1e33259926917f12efbe9c4bb37"
+    }
+  },
+  "sourceHashes": {
+    "qa/ai-capability-contract-v1.json": "637c2b53f2d984028ae394e07af3669a265804cb936f65f132e4fec89c75318e",
+    "src/ai/contract.ts": "9bd517e81b5227e107b1b0eb60c360c699ef8d21ab09424ed85a2f93aec6d90f",
+    "src/ai/adapters/cloudflare-ai-binding.ts": "32d22f736d47a83c57cb5753533aaa2c7d04489e61ac6dc134d69f00c43d5c5b",
+    "src/ai/adapters/cloudflare-gateway.ts": "9f22cac45113cf48209df6c3e4984c1a056112de00ca52169237db05e9ba7296",
+    "src/ai/adapters/normalize.ts": "5501edc15460b0f17c466c997f5eb9d30893c88e3ab93bf801444528d735afa8",
+    "src/ai/selected-binding.ts": "05970a7bce53a44f9cad81fc3b8f6c7cbc8e01719d0db93cb7823992c46fc805"
+  }
+}

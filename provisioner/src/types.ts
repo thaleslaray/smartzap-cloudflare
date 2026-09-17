@@ -88,6 +88,9 @@ export interface ReleaseBaseline {
 export interface SmartZapReleaseManifest {
   schemaVersion: 2;
   version: string;
+  commitSha: string;
+  channel: "stable" | "rc" | "beta";
+  databaseSchemaVersion: number;
   createdAt: string;
   compatibilityDate: string;
   compatibilityFlags: string[];
@@ -119,6 +122,24 @@ export interface InstallPlan {
 export interface InstallSecrets {
   masterPassword: string;
   vaultKey: string;
+}
+
+export type InstallProgressStage =
+  | "starting"
+  | "database"
+  | "storage"
+  | "processing"
+  | "schema"
+  | "application"
+  | "automation"
+  | "operations"
+  | "verification";
+
+export interface InstallProgressEvent {
+  type: "progress";
+  stage: InstallProgressStage;
+  percent: number;
+  message: string;
 }
 
 export interface CreatedResource {

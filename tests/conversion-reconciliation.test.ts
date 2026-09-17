@@ -73,6 +73,8 @@ async function localAcceptedLead() {
 }
 
 beforeEach(async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM conversion_ad_insights"),
     env.DB.prepare("DELETE FROM conversion_reconciliation_runs"),
@@ -82,7 +84,10 @@ beforeEach(async () => {
   await settingsDb(env.DB).set("whatsapp_waba_id", "22222");
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe("reconciliação de conversões Meta", () => {
   it("persiste um retrato agregado e compara Ads Insights com fatos locais", async () => {
