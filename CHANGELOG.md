@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.0-rc.64] - 2026-09-18
+
+- Faz `fork:verify --protect-main` aplicar e verificar a proteção documentada da branch principal: PR obrigatório, check `validar`, bloqueio de force-push e exclusão.
+- Falha fechado quando a conta autenticada não administra o fork, sem alterar branches nem contornar permissões do GitHub.
+- Preserva integralmente o artefato RC63 e sua homologação; candidata RC, sem merge ou release estável automática.
+
 ## [1.0.0-rc.63] - 2026-09-18
 
 - Corrige cancelamento terminal de campanhas agendadas, duplicidade por telefone normalizado e os fluxos E2E de contatos, MiniApps e projetos de template.

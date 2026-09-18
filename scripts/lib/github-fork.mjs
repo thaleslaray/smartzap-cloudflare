@@ -63,3 +63,35 @@ export function synchronizationRef(mainRef) {
   if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error("SHA de main inválido para criar upstream-sync.");
   return { ref: "refs/heads/upstream-sync", sha };
 }
+
+export function mainProtectionRequest() {
+  return {
+    required_status_checks: { strict: true, contexts: ["validar"] },
+    enforce_admins: true,
+    required_pull_request_reviews: { required_approving_review_count: 0 },
+    restrictions: null,
+    required_conversation_resolution: true,
+    allow_force_pushes: false,
+    allow_deletions: false,
+  };
+}
+
+export function assertMainProtection(protection) {
+  const contexts = protection?.required_status_checks?.contexts || [];
+  const valid = contexts.includes("validar")
+    && protection?.required_status_checks?.strict === true
+    && protection?.enforce_admins?.enabled === true
+    && protection?.required_pull_request_reviews != null
+    && protection?.allow_force_pushes?.enabled === false
+    && protection?.allow_deletions?.enabled === false;
+  if (!valid) {
+    throw new Error("Proteção de main incompleta: exija PR, check validar e bloqueie force-push/exclusão.");
+  }
+  return {
+    branch: "main",
+    pullRequestRequired: true,
+    requiredCheck: "validar",
+    forcePushBlocked: true,
+    deletionBlocked: true,
+  };
+}

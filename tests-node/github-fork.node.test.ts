@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   assertForkBranches,
   assertIndependentForkOwner,
+  assertMainProtection,
   assertTrueGitHubFork,
   githubForkTarget,
+  mainProtectionRequest,
   normalizeGitHubOwner,
   synchronizationRef,
 } from "../scripts/lib/github-fork.mjs";
@@ -55,5 +57,28 @@ describe("verificação do fork verdadeiro", () => {
     const sha = "a".repeat(40);
     expect(synchronizationRef({ object: { sha } })).toEqual({ ref: "refs/heads/upstream-sync", sha });
     expect(() => synchronizationRef({ object: { sha: "main" } })).toThrow(/SHA/);
+  });
+
+  it("exige PR, check validar e bloqueia force-push/exclusão em main", () => {
+    expect(mainProtectionRequest()).toEqual(expect.objectContaining({
+      required_status_checks: { strict: true, contexts: ["validar"] },
+      required_pull_request_reviews: { required_approving_review_count: 0 },
+      allow_force_pushes: false,
+      allow_deletions: false,
+    }));
+    expect(assertMainProtection({
+      required_status_checks: { strict: true, contexts: ["validar"] },
+      enforce_admins: { enabled: true },
+      required_pull_request_reviews: {},
+      allow_force_pushes: { enabled: false },
+      allow_deletions: { enabled: false },
+    })).toEqual(expect.objectContaining({ requiredCheck: "validar", pullRequestRequired: true }));
+    expect(() => assertMainProtection({
+      required_status_checks: { strict: true, contexts: [] },
+      enforce_admins: { enabled: true },
+      required_pull_request_reviews: {},
+      allow_force_pushes: { enabled: false },
+      allow_deletions: { enabled: false },
+    })).toThrow(/Proteção de main incompleta/);
   });
 });
