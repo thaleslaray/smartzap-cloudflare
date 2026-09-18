@@ -4,6 +4,7 @@
 
 - Faz `fork:verify --protect-main` aplicar e verificar a proteção documentada da branch principal: PR obrigatório, check `validar`, bloqueio de force-push e exclusão.
 - Falha fechado quando a conta autenticada não administra o fork, sem alterar branches nem contornar permissões do GitHub.
+- Reconhece a chave determinística do teste BYOK como fixture pública no scanner de histórico, mantendo a exceção limitada ao arquivo e valor exatos.
 - Preserva integralmente o artefato RC63 e sua homologação; candidata RC, sem merge ou release estável automática.
 
 ## [1.0.0-rc.63] - 2026-09-18

@@ -18,6 +18,7 @@ regexes = [
 ]
 paths = [
   '''(^|/)config/wrangler\.test\.jsonc$''',
+  '''(^|/)tests/ai-provider-credentials\.test\.ts$''',
   '''(^|/)tests/vault\.test\.ts$''',
   '''(^|/)vitest\.config\.ts$''',
 ]
@@ -29,6 +30,7 @@ condition = "AND"
 stopwords = ["01234567", "fedcba98"]
 paths = [
   '''(^|/)config/wrangler\.test\.jsonc$''',
+  '''(^|/)tests/ai-provider-credentials\.test\.ts$''',
   '''(^|/)tests/vault\.test\.ts$''',
   '''(^|/)vitest\.config\.ts$''',
 ]
