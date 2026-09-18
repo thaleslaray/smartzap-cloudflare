@@ -1,8 +1,9 @@
 import {
-  aiConfiguration,
+  AiDraftError,
   AI_PROMPT_VERSION,
   generateGroundedText,
 } from "./drafts";
+import { selectedAiExecution } from "./selected-binding";
 import { aiUsageLimits } from "./limits";
 import { conversationsDb } from "../db/conversations";
 import { settingsDb } from "../db/settings";
@@ -18,6 +19,7 @@ import {
 import {
   agentKnowledgeDocumentIds,
   extractKnowledgeSources,
+  knowledgeIndexConfig,
   searchKnowledge,
 } from "../knowledge/service";
 import {
@@ -25,6 +27,7 @@ import {
   type KnowledgeIndexEvent,
 } from "../knowledge/indexing";
 import { automationPolicyDecision } from "./policy";
+import { activeQaAiFault } from "../qa/ai-faults";
 
 export { automationPolicyDecision } from "./policy";
 
@@ -36,6 +39,23 @@ export type AutomationEvent = {
 export type AutomationQueueEvent =
   | AutomationEvent
   | KnowledgeIndexEvent;
+
+export type AutomationEventResult =
+  | { disposition: "ack"; status: "sent" | "skipped" }
+  | { disposition: "retry"; reason: "provider_error" | "internal_error" | "ai_search_unavailable" }
+  | { disposition: "terminal"; reason: string };
+
+const ack = (status: "sent" | "skipped"): AutomationEventResult => ({
+  disposition: "ack",
+  status,
+});
+const retry = (
+  reason: "provider_error" | "internal_error" | "ai_search_unavailable",
+): AutomationEventResult => ({ disposition: "retry", reason });
+const terminal = (reason: string): AutomationEventResult => ({
+  disposition: "terminal",
+  reason,
+});
 
 export async function automationDebounceSeconds(
   db: D1Database,
@@ -61,10 +81,10 @@ async function sha256(value: string): Promise<string> {
 export async function processAutomationEvent(
   env: Env,
   event: AutomationEvent,
-): Promise<"sent" | "skipped" | "failed"> {
-  if (env.INBOX_AUTOMATION_ENABLED !== "true") return "skipped";
+): Promise<AutomationEventResult> {
+  if (env.INBOX_AUTOMATION_ENABLED !== "true") return ack("skipped");
   if ((await settingsDb(env.DB).get("ai_global_enabled")) !== "true")
-    return "skipped";
+    return ack("skipped");
   const db = conversationsDb(env.DB);
   let conversation = (await db.get(event.conversationId)) as {
     id: string;
@@ -108,21 +128,21 @@ export async function processAutomationEvent(
     conversation.ai_enabled !== 1 ||
     (conversation.ai_agent_id && conversation.ai_agent_active !== 1)
   )
-    return "skipped";
+    return ack("skipped");
   if (
     conversation.automation_paused_until &&
     conversation.automation_paused_until > nowSeconds
   )
-    return "skipped";
-  const config = aiConfiguration(env);
-  if (!config.ready) return "skipped";
+    return ack("skipped");
+  const { config, ai: selectedAi } = await selectedAiExecution(env);
+  if (!config.ready) return ack("skipped");
   const context = await db.aiContext(event.conversationId);
   // Mensagem mais nova sempre vence: debounce/reentrega não pode gerar resposta velha.
   if (
     !context.sourceMessageId ||
     context.sourceMessageId !== event.sourceMessageId
   )
-    return "skipped";
+    return ack("skipped");
   const requestKey = `auto:${event.sourceMessageId}`;
   const pending = await db.beginAiDraft({
     id: crypto.randomUUID(),
@@ -132,8 +152,15 @@ export async function processAutomationEvent(
     model: config.model,
     promptVersion: AI_PROMPT_VERSION,
   });
-  if (!pending.created)
-    return pending.draft.status === "approved" ? "skipped" : "skipped";
+  if (!pending.created) {
+    if (
+      pending.draft.status === "failed" &&
+      pending.draft.error_code === "automation_retryable"
+    ) {
+      const restarted = await db.restartRetryableAiDraft(pending.draft.id);
+      if (!restarted) return ack("skipped");
+    } else return ack("skipped");
+  }
   // A reserva entra na contagem antes da chamada paga. Assim, automação e
   // rascunhos humanos compartilham a mesma cota e rajadas concorrentes não
   // atravessam o limite lendo um contador antigo.
@@ -141,10 +168,11 @@ export async function processAutomationEvent(
   const usage = await db.aiUsageCounts(event.conversationId);
   if (usage.hourly > limits.hourly || usage.daily > limits.daily) {
     await db.failAiDraft(pending.draft.id, "rate_limited");
-    return "skipped";
+    return ack("skipped");
   }
   const started = Date.now();
   let pendingHandoffReason: string | null = null;
+  let generationCompleted = false;
   try {
     const latestText =
       context.messages
@@ -165,8 +193,12 @@ export async function processAutomationEvent(
         usage: { promptTokens: 0, outputTokens: 0 },
       };
     } else {
+      const qaFault = await activeQaAiFault(env);
+      if (qaFault?.kind === "ai_search_unavailable")
+        throw new AiDraftError("provider_error", true, "ai_search_unavailable");
+      const indexConfig = knowledgeIndexConfig(env);
       const documentIds = conversation.ai_agent_id
-        ? await agentKnowledgeDocumentIds(env.DB, conversation.ai_agent_id)
+        ? await agentKnowledgeDocumentIds(env.DB, conversation.ai_agent_id, indexConfig)
         : [];
       if (!documentIds.length) {
         await db.failAiDraft(pending.draft.id, "no_agent_knowledge");
@@ -175,13 +207,14 @@ export async function processAutomationEvent(
             mode: "human",
             handoffReason: "Agente sem documentos vinculados na base",
           });
-        return "skipped";
+        return ack("skipped");
       }
       const retrieval = await searchKnowledge(env.AI_SEARCH, latestText, {
         maxResults: conversation.ai_agent_rag_max_results ?? 5,
         scoreThreshold:
           conversation.ai_agent_rag_similarity_threshold ?? 0.5,
         documentIds,
+        indexConfig,
       });
       const sources = extractKnowledgeSources(retrieval).slice(
         0,
@@ -194,7 +227,7 @@ export async function processAutomationEvent(
             mode: "human",
             handoffReason: "Base de conhecimento sem resposta relevante",
           });
-        return "skipped";
+        return ack("skipped");
       }
       const memory = conversation.contact_id
         ? await env.DB.prepare(
@@ -225,7 +258,7 @@ export async function processAutomationEvent(
           ]
         : context.messages;
       generated = await generateGroundedText(
-        env.AI,
+        selectedAi,
         config,
         enriched,
         sources,
@@ -233,6 +266,7 @@ export async function processAutomationEvent(
           temperature: conversation.ai_agent_temperature ?? 0.7,
           maxTokens: conversation.ai_agent_max_tokens ?? 1024,
           trustedInstructions,
+          idempotencyKey: requestKey,
         },
       );
     }
@@ -241,7 +275,11 @@ export async function processAutomationEvent(
       promptTokens: generated.usage.promptTokens,
       outputTokens: generated.usage.outputTokens,
     });
-    if (!draft) return "failed";
+    if (!draft) {
+      await db.failAiDraft(pending.draft.id, "automation_retryable");
+      return retry("internal_error");
+    }
+    generationCompleted = true;
     // A aprovação automática é deliberadamente depois da geração e antes da
     // reserva. A revalidação abaixo torna handoff/pausa concorrentes terminais.
     const approved = await db.reviewAiDraft(
@@ -249,7 +287,7 @@ export async function processAutomationEvent(
       draft.id,
       "approved",
     );
-    if (!approved) return "skipped";
+    if (!approved) return ack("skipped");
     const after = (await db.get(event.conversationId)) as {
       mode?: string;
       status?: string;
@@ -267,7 +305,7 @@ export async function processAutomationEvent(
       (after.automation_paused_until &&
         after.automation_paused_until > Math.floor(Date.now() / 1000))
     )
-      return "skipped";
+      return ack("skipped");
     const sends = conversationSendsDb(env.DB);
     const candidate = await sends.candidate(event.conversationId, draft.id);
     if (
@@ -275,19 +313,20 @@ export async function processAutomationEvent(
       candidate.source_message_id !== candidate.latest_inbound_id ||
       !candidate.text_body
     )
-      return "skipped";
+      return ack("skipped");
     const now = Math.floor(Date.now() / 1000);
     if (
       !candidate.latest_inbound_at ||
       candidate.latest_inbound_at < now - 24 * 60 * 60
     )
-      return "skipped";
+      return ack("skipped");
     const creds = await getCredentials(env);
-    if (!creds || candidate.phone_number_id !== creds.phoneId) return "failed";
+    if (!creds || candidate.phone_number_id !== creds.phoneId)
+      return terminal("whatsapp_not_configured");
     try {
       assertPilotInboxRecipient(env, candidate.phone);
     } catch (error) {
-      if (error instanceof PilotSafetyError) return "skipped";
+      if (error instanceof PilotSafetyError) return ack("skipped");
       throw error;
     }
     const recipient = resolveContactRecipient({
@@ -295,7 +334,7 @@ export async function processAutomationEvent(
       userId: candidate.user_id,
       parentUserId: candidate.parent_user_id,
     });
-    if (!recipient) return "failed";
+    if (!recipient) return terminal("recipient_unavailable");
     const sendId = crypto.randomUUID();
     const reservation = await sends.reserve({
       id: sendId,
@@ -304,7 +343,7 @@ export async function processAutomationEvent(
       phoneHash: await sha256(recipientAuditKey(recipient)),
       dailyLimit: pilotLimit(env),
     });
-    if (!reservation || !reservation.created) return "skipped";
+    if (!reservation || !reservation.created) return ack("skipped");
     // Última trava imediatamente antes do POST remoto.
     const finalState = (await db.get(event.conversationId)) as {
       mode?: string;
@@ -328,7 +367,7 @@ export async function processAutomationEvent(
         errorCode: "handoff_before_send",
         errorDetail: "Handoff ocorreu antes do envio automático.",
       });
-      return "skipped";
+      return ack("skipped");
     }
     const sent = await whatsappClient(creds).sendText(
       recipient,
@@ -346,7 +385,7 @@ export async function processAutomationEvent(
           mode: "human",
           handoffReason: pendingHandoffReason,
         });
-      return "failed";
+      return terminal(sent.ambiguous ? "send_ambiguous" : "send_rejected");
     }
     await sends.accept(sendId, sent.messageId, now);
     if (pendingHandoffReason)
@@ -368,25 +407,51 @@ export async function processAutomationEvent(
         Date.now() - started,
       )
       .run();
-    return "sent";
-  } catch {
+    return ack("sent");
+  } catch (error) {
     if (pendingHandoffReason)
       await db.setOperation(event.conversationId, {
         mode: "human",
         handoffReason: pendingHandoffReason,
       });
-    await db.failAiDraft(pending.draft.id, "automation_failed");
-    return "failed";
+    if (generationCompleted)
+      return terminal("post_generation_failure");
+    const operationalFailure = error instanceof AiDraftError
+      ? error.operationalFailure
+      : null;
+    const retryable = !(error instanceof AiDraftError) || error.retryable;
+    await db.failAiDraft(
+      pending.draft.id,
+      retryable
+        ? operationalFailure === "ai_search_unavailable"
+          ? "ai_search_unavailable"
+          : "automation_retryable"
+        : operationalFailure
+          ? operationalFailure
+          : "automation_failed",
+    );
+    return retryable
+      ? retry(
+          operationalFailure === "ai_search_unavailable"
+            ? "ai_search_unavailable"
+            : error instanceof AiDraftError
+              ? "provider_error"
+              : "internal_error",
+        )
+      : terminal(operationalFailure ?? "provider_failure");
   }
 }
 
 export async function handleAutomationBatch(
   events: AutomationQueueEvent[],
   env: Env,
-): Promise<void> {
+): Promise<AutomationEventResult[]> {
+  const results: AutomationEventResult[] = [];
   for (const event of events) {
-    if (event.kind === "knowledge_index")
+    if (event.kind === "knowledge_index") {
       await processKnowledgeIndexEvent(env, event);
-    else await processAutomationEvent(env, event);
+      results.push(ack("skipped"));
+    } else results.push(await processAutomationEvent(env, event));
   }
+  return results;
 }

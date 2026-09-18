@@ -52,12 +52,14 @@ function AuthedApp() {
   });
   if (setupGate.isLoading) return loading;
   if (setupGate.isError)
-    return <div className="flex min-h-screen items-center justify-center px-6 text-center text-sm text-red-300">Não foi possível verificar a instalação. Recarregue a página ou confira as migrações do D1.</div>;
+    return <div className="flex min-h-screen items-center justify-center px-6 text-center text-sm text-red-300">Não foi possível verificar a instalação. Recarregue a página e tente novamente.</div>;
   if (setupGate.data?.required && !setupGate.data.complete && location.pathname !== "/setup")
     return <Navigate to="/setup" replace />;
+  if (setupGate.data?.required && setupGate.data.complete && location.pathname === "/setup")
+    return <Navigate to="/" replace />;
   return (
     <Routes>
-      <Route element={<Shell />}>
+      <Route element={<Shell setupOnly={Boolean(setupGate.data?.required && !setupGate.data.complete)} />}>
         <Route index element={<Dashboard />} />
         <Route path="campaigns" element={<Campaigns />} />
         <Route path="campaigns/new" element={<CampaignNew />} />

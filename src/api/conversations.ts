@@ -6,14 +6,15 @@ import { parsePage } from "../domain/pagination";
 import {
   AI_PROMPT_VERSION,
   AiDraftError,
-  aiConfiguration,
   generateDraftText,
   generateGroundedText,
 } from "../ai/drafts";
+import { selectedAiExecution } from "../ai/selected-binding";
 import { aiUsageLimits } from "../ai/limits";
 import {
   agentKnowledgeDocumentIds,
   extractKnowledgeSources,
+  knowledgeIndexConfig,
   searchKnowledge,
 } from "../knowledge/service";
 import { readJsonBody } from "./body";
@@ -718,7 +719,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       ai_enabled?: number;
     } | null;
     if (!conversation) return c.json({ error: "conversa não encontrada" }, 404);
-    const config = aiConfiguration(c.env);
+    const { config } = await selectedAiExecution(c.env);
     const sendWindow = await conversationsDb(c.env.DB).serviceWindowState(
       id.data,
     );
@@ -746,7 +747,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
     if (!body.success) return c.json({ error: "payload inválido" }, 400);
     if (!(await conversationsDb(c.env.DB).get(id.data)))
       return c.json({ error: "conversa não encontrada" }, 404);
-    if (body.data.enabled && !aiConfiguration(c.env).ready)
+    if (body.data.enabled && !(await selectedAiExecution(c.env)).config.ready)
       return c.json(
         {
           error:
@@ -777,7 +778,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       ai_agent_handoff_instructions?: string | null;
     } | null;
     if (!conversation) return c.json({ error: "conversa não encontrada" }, 404);
-    const config = aiConfiguration(c.env);
+    const { config, ai: selectedAi } = await selectedAiExecution(c.env);
     if (!config.ready) return c.json({ error: "IA indisponível" }, 503);
     if (conversation.ai_enabled !== 1)
       return c.json({ error: "IA não ativada para esta conversa" }, 409);
@@ -865,8 +866,9 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
         context.messages
           .filter((message) => message.direction === "inbound")
           .at(-1)?.text ?? "";
+      const indexConfig = knowledgeIndexConfig(c.env);
       const documentIds = conversation.ai_agent_id
-        ? await agentKnowledgeDocumentIds(c.env.DB, conversation.ai_agent_id)
+        ? await agentKnowledgeDocumentIds(c.env.DB, conversation.ai_agent_id, indexConfig)
         : [];
       const sources = documentIds.length
         ? extractKnowledgeSources(
@@ -875,15 +877,18 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
               maxResults: conversation.ai_agent_rag_max_results ?? 5,
               scoreThreshold:
                 conversation.ai_agent_rag_similarity_threshold ?? 0.5,
+              indexConfig,
             }).catch(() => null),
           ).slice(0, conversation.ai_agent_rag_max_results ?? 5)
         : [];
       const generated = sources.length
-        ? await generateGroundedText(c.env.AI, config, enriched, sources, {
+        ? await generateGroundedText(selectedAi, config, enriched, sources, {
             trustedInstructions,
+            idempotencyKey: body.data.requestKey,
           })
-        : await generateDraftText(c.env.AI, config, enriched, {
+        : await generateDraftText(selectedAi, config, enriched, {
             trustedInstructions,
+            idempotencyKey: body.data.requestKey,
           });
       const draft = await db.completeAiDraft(pending.draft.id, {
         text: generated.text,
@@ -895,17 +900,34 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
     } catch (error) {
       const code =
         error instanceof AiDraftError ? error.code : "provider_error";
-      await db.failAiDraft(pending.draft.id, code);
+      const operationalFailure = error instanceof AiDraftError
+        ? error.operationalFailure
+        : null;
+      const persistedCode = operationalFailure
+        ? operationalFailure
+        : code;
+      await db.failAiDraft(pending.draft.id, persistedCode);
       console.error(
         JSON.stringify({
           level: "error",
           event: "ai_draft_failed",
-          code,
+          code: persistedCode,
           conversationId: id.data,
           draftId: pending.draft.id,
         }),
       );
-      return c.json({ error: "não foi possível gerar o rascunho de IA" }, 503);
+      const guidance = operationalFailure === "quota"
+        ? "A conta OpenAI está sem saldo ou atingiu a cota. Adicione saldo ou aumente o limite e tente novamente."
+        : operationalFailure === "authentication"
+          ? "A chave OpenAI foi recusada. Substitua e teste a chave na Central de IA."
+          : operationalFailure === "permission"
+            ? "A chave OpenAI não tem permissão para este modelo. Revise o projeto e as permissões da chave."
+            : operationalFailure === "rate_limit"
+              ? "A OpenAI limitou temporariamente as chamadas. Aguarde alguns segundos e tente novamente."
+              : operationalFailure === "ai_search_unavailable"
+                ? "A base de conhecimento está temporariamente indisponível. Tente novamente em instantes."
+                : "Não foi possível gerar o rascunho de IA. Tente novamente em instantes.";
+      return c.json({ error: guidance, errorCode: persistedCode }, 503);
     }
   })
   .patch("/:id/ai/drafts/:draftId", async (c) => {

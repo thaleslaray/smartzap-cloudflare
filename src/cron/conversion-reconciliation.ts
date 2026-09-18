@@ -12,7 +12,7 @@ function utcDay(epochMs: number) {
 }
 
 function safeGraphVersion(value: string | undefined) {
-  return value && /^v\d+\.\d+$/.test(value) ? value : "v25.0";
+  return value && /^v\d+\.\d+$/.test(value) ? value : "v26.0";
 }
 
 function safeAdAccountId(value: string | undefined) {

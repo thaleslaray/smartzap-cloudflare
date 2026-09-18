@@ -30,6 +30,8 @@ import { googleCalendarPublicRoutes, googleCalendarRoutes } from "./google-calen
 import { pricingRoutes } from "./pricing";
 import { conversionsRoutes } from "./conversions";
 import { setupRoutes } from "./setup";
+import { aiProviderCredentialRoutes } from "./ai-provider-credentials";
+import { qaRoutes } from "./qa";
 
 export function createApp() {
   const app = new Hono<{ Bindings: Env }>();
@@ -63,6 +65,8 @@ export function createApp() {
   app.route("/api/auth", authRoutes);
   app.route("/api/contacts", contactsRoutes);
   app.route("/api/templates", templatesRoutes);
+  app.route("/api/settings/ai-providers", aiProviderCredentialRoutes);
+  app.route("/api/qa", qaRoutes);
   app.route("/api/settings", settingsRoutes);
   app.route("/api/setup", setupRoutes);
   app.route("/api/google-calendar", googleCalendarRoutes);

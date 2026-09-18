@@ -504,6 +504,16 @@ export async function cancelCampaign(
         error: `campanha em status ${current?.status ?? "desconhecido"} não pode ser cancelada`,
       };
   }
+  await db
+    .prepare(
+      `UPDATE campaign_contacts
+       SET status = 'skipped', error_code = 'CAMPAIGN_CANCELLED',
+           error_detail = 'Campanha cancelada antes do envio.',
+           updated_at = datetime('now')
+       WHERE campaign_id = ?1 AND status IN ('pending', 'sending')`,
+    )
+    .bind(campaign.id)
+    .run();
   // O D1 é a trava terminal; mesmo se terminate falhar, o Workflow checa
   // cancelled a cada batch. Ainda assim, registra a falha para intervenção.
   const workflowId = (await cdb.get(id))?.workflow_id ?? campaign.workflow_id;

@@ -1,11 +1,19 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { readJsonBody } from "./body";
-import { AiDraftError, aiConfiguration, generateGroundedText } from "../ai/drafts";
+import { AiDraftError, generateGroundedText } from "../ai/drafts";
+import {
+  homologationAiExecution,
+  selectedAiExecution,
+  type AiHomologationAttempt,
+} from "../ai/selected-binding";
 import { automationPolicyDecision } from "../ai/policy";
+import { hasValidQaMutationCredential } from "../middleware/auth";
+import { activeQaAiFault } from "../qa/ai-faults";
 import {
   agentKnowledgeDocumentIds,
   extractKnowledgeSources,
+  knowledgeIndexConfig,
   searchKnowledge,
 } from "../knowledge/service";
 
@@ -22,16 +30,181 @@ const schema = z.object({
   handoff_enabled: z.boolean().default(true),
   handoff_instructions: z.string().trim().max(4000).default(""),
 }).strict();
-const agentTestSchema = z.object({
+const agentTestFields = {
   message: z.string().trim().min(2).max(2000).optional(),
   messages: z.array(z.object({
     role: z.enum(["user", "assistant"]),
     text: z.string().trim().min(1).max(2000),
   }).strict()).min(1).max(20).optional(),
-}).strict().refine(
-  (value) => Boolean(value.message) !== Boolean(value.messages),
+};
+const exactlyOneConversationInput = (value: {
+  message?: string;
+  messages?: Array<{ role: "user" | "assistant"; text: string }>;
+}) => Boolean(value.message) !== Boolean(value.messages);
+const agentTestSchema = z.object(agentTestFields).strict().refine(
+  exactlyOneConversationInput,
   { message: "informe message ou messages" },
 );
+const agentHomologationTestSchema = z.object({
+  ...agentTestFields,
+  modelKey: z.string().trim().min(1).max(200),
+}).strict().refine(
+  exactlyOneConversationInput,
+  { message: "informe message ou messages" },
+);
+
+type AgentTestInput = z.infer<typeof agentTestSchema>;
+type AgentExecution = Awaited<ReturnType<typeof selectedAiExecution>> | Awaited<
+  ReturnType<typeof homologationAiExecution>
+>;
+
+function homologationMetadata(
+  execution: AgentExecution,
+  resolution?: "provider" | "policy_fallback",
+) {
+  if (!("attempts" in execution) || !("model" in execution)) return {};
+  const attempts = execution.attempts as AiHomologationAttempt[];
+  const sum = (field: "inputTokens" | "outputTokens") => {
+    const known = attempts.flatMap((attempt) =>
+      attempt[field] === null ? [] : [attempt[field]],
+    );
+    return known.length ? known.reduce((total, value) => total + value, 0) : null;
+  };
+  return {
+    homologation: {
+      modelKey: execution.model.key,
+      provider: execution.model.provider,
+      modelId: execution.model.modelId,
+      providerAttempts: attempts.length,
+      inputTokens: sum("inputTokens"),
+      outputTokens: sum("outputTokens"),
+      resolution: resolution ?? null,
+      attempts,
+    },
+  };
+}
+
+async function executeAgentTest(
+  c: Context<{ Bindings: Env }>,
+  body: AgentTestInput,
+  executionFactory: () => Promise<AgentExecution>,
+) {
+  const agentId = c.req.param("id");
+  if (!agentId) return c.json({ error: "agente inexistente" }, 404);
+  const agent = await c.env.DB.prepare(
+    `SELECT instructions,temperature,max_tokens,rag_similarity_threshold,rag_max_results,
+            handoff_enabled,handoff_instructions
+     FROM ai_agents WHERE id=?1`,
+  ).bind(agentId).first<{
+    instructions: string; temperature: number; max_tokens: number;
+    rag_similarity_threshold: number; rag_max_results: number;
+    handoff_enabled: number; handoff_instructions: string;
+  }>();
+  // O simulador não envia mensagens nem participa da automação do inbox.
+  // Portanto deve permitir validar um agente desativado sem exigir que ele
+  // seja exposto a conversas reais apenas para fins de teste.
+  if (!agent) return c.json({ error: "agente inexistente" }, 404);
+  const history = body.messages
+    ? body.messages.map((message, index) => ({
+        id: `test-${index}`,
+        direction: message.role === "user"
+          ? "inbound" as const
+          : "outbound" as const,
+        text: message.text,
+      }))
+    : [{
+        id: "test-0",
+        direction: "inbound" as const,
+        text: body.message!,
+      }];
+  const latestMessage = history.at(-1);
+  if (latestMessage?.direction !== "inbound")
+    return c.json(
+      { error: "a última mensagem da conversa precisa ser do cliente" },
+      400,
+    );
+  const latestQuestion = latestMessage.text;
+  const policy = automationPolicyDecision(
+    latestQuestion,
+    agent.handoff_enabled !== 0,
+  );
+  if (policy)
+    return c.json({ text: policy.text, grounded: true });
+  let sources: string[];
+  try {
+    const qaFault = await activeQaAiFault(c.env);
+    if (qaFault?.kind === "ai_search_unavailable") {
+      return c.json({
+        text: "A base de conhecimento está temporariamente indisponível. O caso precisa ser encaminhado para uma pessoa.",
+        grounded: false,
+        errorCode: "ai_search_unavailable",
+      });
+    }
+    const indexConfig = knowledgeIndexConfig(c.env);
+    const documentIds = await agentKnowledgeDocumentIds(
+      c.env.DB,
+      agentId,
+      indexConfig,
+    );
+    if (!documentIds.length)
+      return c.json({
+        text: "Este agente ainda não possui documentos vinculados. O caso precisa ser encaminhado para uma pessoa.",
+        grounded: false,
+      });
+    sources = extractKnowledgeSources(
+      await searchKnowledge(c.env.AI_SEARCH, latestQuestion, {
+        maxResults: agent.rag_max_results,
+        scoreThreshold: agent.rag_similarity_threshold,
+        documentIds,
+        indexConfig,
+      }),
+    ).slice(0, agent.rag_max_results);
+  } catch {
+    return c.json({
+      text: "A base de conhecimento está temporariamente indisponível. O caso precisa ser encaminhado para uma pessoa.",
+      grounded: false,
+    });
+  }
+  if (!sources.length)
+    return c.json({
+      text: "Não encontrei essa informação na base. O caso precisa ser encaminhado para uma pessoa.",
+      grounded: false,
+    });
+  let execution: AgentExecution | undefined;
+  try {
+    execution = await executionFactory();
+    const generated = await generateGroundedText(
+      execution.ai,
+      execution.config,
+      history,
+      sources,
+      {
+        temperature: agent.temperature,
+        maxTokens: agent.max_tokens,
+        trustedInstructions: [
+          agent.instructions,
+          agent.handoff_enabled !== 0 && agent.handoff_instructions
+            ? `Transferência: ${agent.handoff_instructions}`
+            : "",
+        ].filter(Boolean).join("\n"),
+      },
+    );
+    return c.json({
+      text: generated.text,
+      grounded: true,
+      ...homologationMetadata(execution, generated.origin),
+    });
+  } catch (error) {
+    return c.json({
+      text: "Não consegui gerar uma resposta fundamentada. O caso precisa ser encaminhado para uma pessoa.",
+      grounded: false,
+      errorCode: error instanceof AiDraftError
+        ? error.operationalFailure ?? error.code
+        : "provider_error",
+      ...(execution ? homologationMetadata(execution) : {}),
+    });
+  }
+}
 
 export const agentsRoutes = new Hono<{ Bindings: Env }>()
   .get("/", async (c) => {
@@ -156,101 +329,28 @@ export const agentsRoutes = new Hono<{ Bindings: Env }>()
     return c.json({ ok: true });
   })
   .post("/:id/test", async (c) => {
-    const agent = await c.env.DB.prepare(
-      `SELECT instructions,temperature,max_tokens,rag_similarity_threshold,rag_max_results,
-              handoff_enabled,handoff_instructions
-       FROM ai_agents WHERE id=?1`,
-    ).bind(c.req.param("id")).first<{
-      instructions: string; temperature: number; max_tokens: number;
-      rag_similarity_threshold: number; rag_max_results: number;
-      handoff_enabled: number; handoff_instructions: string;
-    }>();
-    // O simulador não envia mensagens nem participa da automação do inbox.
-    // Portanto deve permitir validar um agente desativado sem exigir que ele
-    // seja exposto a conversas reais apenas para fins de teste.
-    if (!agent) return c.json({ error: "agente inexistente" }, 404);
     const raw = await readJsonBody(c, 48_000);
     if (!raw.ok) return c.json({ error: raw.error }, raw.status);
     const body = agentTestSchema.safeParse(raw.value);
     if (!body.success) return c.json({ error: "mensagem inválida" }, 400);
-    const history = body.data.messages
-      ? body.data.messages.map((message, index) => ({
-          id: `test-${index}`,
-          direction: message.role === "user"
-            ? "inbound" as const
-            : "outbound" as const,
-          text: message.text,
-        }))
-      : [{
-          id: "test-0",
-          direction: "inbound" as const,
-          text: body.data.message!,
-        }];
-    const latestMessage = history.at(-1);
-    if (latestMessage?.direction !== "inbound")
-      return c.json(
-        { error: "a última mensagem da conversa precisa ser do cliente" },
-        400,
-      );
-    const latestQuestion = latestMessage.text;
-    const policy = automationPolicyDecision(
-      latestQuestion,
-      agent.handoff_enabled !== 0,
-    );
-    if (policy)
-      return c.json({ text: policy.text, grounded: true });
-    let sources: string[];
+    return executeAgentTest(c, body.data, () => selectedAiExecution(c.env));
+  })
+  .post("/:id/homologation-test", async (c) => {
+    // Responde como rota inexistente fora do ambiente e da credencial de QA;
+    // uma sessão administrativa comum nunca pode disparar candidatos pagos.
+    if (!(await hasValidQaMutationCredential(c))) return c.notFound();
+    const raw = await readJsonBody(c, 52_000);
+    if (!raw.ok) return c.json({ error: raw.error }, raw.status);
+    const body = agentHomologationTestSchema.safeParse(raw.value);
+    if (!body.success) return c.json({ error: "homologação inválida" }, 400);
+    let execution: Awaited<ReturnType<typeof homologationAiExecution>>;
     try {
-      const documentIds = await agentKnowledgeDocumentIds(
-        c.env.DB,
-        c.req.param("id"),
-      );
-      if (!documentIds.length)
-        return c.json({
-          text: "Este agente ainda não possui documentos vinculados. O caso precisa ser encaminhado para uma pessoa.",
-          grounded: false,
-        });
-      sources = extractKnowledgeSources(
-        await searchKnowledge(c.env.AI_SEARCH, latestQuestion, {
-          maxResults: agent.rag_max_results,
-          scoreThreshold: agent.rag_similarity_threshold,
-          documentIds,
-        }),
-      ).slice(0, agent.rag_max_results);
-    } catch {
-      return c.json({
-        text: "A base de conhecimento está temporariamente indisponível. O caso precisa ser encaminhado para uma pessoa.",
-        grounded: false,
-      });
-    }
-    if (!sources.length)
-      return c.json({
-        text: "Não encontrei essa informação na base. O caso precisa ser encaminhado para uma pessoa.",
-        grounded: false,
-      });
-    try {
-      const generated = await generateGroundedText(
-        c.env.AI,
-        aiConfiguration(c.env),
-        history,
-        sources,
-        {
-          temperature: agent.temperature,
-          maxTokens: agent.max_tokens,
-          trustedInstructions: [
-            agent.instructions,
-            agent.handoff_enabled !== 0 && agent.handoff_instructions
-              ? `Transferência: ${agent.handoff_instructions}`
-              : "",
-          ].filter(Boolean).join("\n"),
-        },
-      );
-      return c.json({ text: generated.text, grounded: true });
+      execution = await homologationAiExecution(c.env, body.data.modelKey);
     } catch (error) {
       return c.json({
-        text: "Não consegui gerar uma resposta fundamentada. O caso precisa ser encaminhado para uma pessoa.",
-        grounded: false,
-        errorCode: error instanceof AiDraftError ? error.code : "provider_error",
-      });
+        error: error instanceof Error ? error.message : "modelo indisponível",
+      }, 409);
     }
+    const { modelKey: _modelKey, ...testBody } = body.data;
+    return executeAgentTest(c, testBody, async () => execution);
   });

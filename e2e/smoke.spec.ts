@@ -446,6 +446,40 @@ test("Inbox exige confirmação explícita antes de enviar rascunho aprovado", a
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
   await expect(page).toHaveURL(/\/$/);
+  await page.route("**/api/conversations/22222222-2222-4222-8222-222222222222/ai", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        enabled: true,
+        global: {
+          enabled: true,
+          configured: true,
+          ready: true,
+          model: "openai/gpt-5.6-luna",
+        },
+        sending: { enabled: true, serviceWindowOpen: true },
+        drafts: [{
+          id: "33333333-3333-4333-8333-333333333333",
+          status: "approved",
+          text_body: "Resposta aprovada para confirmação explícita.",
+          model: "openai/gpt-5.6-luna",
+          prompt_tokens: 10,
+          output_tokens: 8,
+          created_at: "2026-08-28T12:00:00.000Z",
+          reviewed_at: "2026-08-28T12:01:00.000Z",
+          send_id: null,
+          send_status: null,
+          send_message_id: null,
+          send_error_code: null,
+        }],
+      }),
+    });
+  });
   await page.goto("/inbox/22222222-2222-4222-8222-222222222222");
   await page.getByRole("button", { name: "Contexto e memória" }).click();
   await expect(page.getByText("Rascunho aprovado")).toBeVisible();
@@ -803,29 +837,54 @@ test("Performance exibe estado sem dados e erro controlado", async ({ page }) =>
   await expect(page.getByRole("alert")).toBeVisible();
 });
 
-test("Central de IA exibe estado pendente quando o provedor global não está pronto", async ({
+test("Central de IA orienta conectar OpenAI quando a chave ainda não existe", async ({
   page,
 }) => {
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
   await expect(page).toHaveURL(/\/$/);
-  await page.route("**/api/settings/health", async (route) => {
+  await page.route("**/api/settings/ai-providers", async (route) => {
     await route.fulfill({
       contentType: "application/json",
       body: JSON.stringify({
-        ai: {
-          enabled: false,
-          configured: true,
-          ready: false,
-          model: "@cf/meta/llama-3.2-3b-instruct",
-        },
+        mode: "byok",
+        providers: [{ provider: "openai", configured: false, fingerprint: null, validatedAt: null }],
       }),
     });
   });
+  await page.route("**/api/settings/ai-models", async (route) => route.fulfill({
+    contentType: "application/json",
+    body: JSON.stringify({
+      models: [],
+      selection: { primaryModelKey: null, fallbackModelKey: null },
+      alerts: [],
+      gateway: { id: "smartzap-staging", billingMode: "byok", requiresProviderKeys: true },
+    }),
+  }));
+  await page.route("**/api/settings/health", async (route) => route.fulfill({
+    contentType: "application/json",
+    body: JSON.stringify({
+      knowledge: {
+        searchConfigured: true,
+        searchReady: true,
+        instanceId: "smartzap-knowledge-v2",
+        embeddingModel: "@cf/baai/bge-m3",
+        status: "ready",
+        total: 0,
+        ready: 0,
+        indexing: 0,
+        failed: 0,
+      },
+    }),
+  }));
   await page.goto("/settings/ai");
-  await expect(page.getByText("Pendente", { exact: true })).toBeVisible();
-  await expect(page.getByText("Cloudflare Workers AI", { exact: true })).toBeVisible();
+  await expect(page.getByText("OpenAI não conectada", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText(/Conecte o Codex da assinatura ou adicione uma chave da API OpenAI/),
+  ).toBeVisible();
+  await expect(page.getByText("Adicione um documento para concluir o teste", { exact: true })).toBeVisible();
+  await expect(page.getByText("Cloudflare Workers AI", { exact: true })).toHaveCount(0);
 });
 
 test("diagnóstico Meta não transforma limite temporário em credencial inválida", async ({

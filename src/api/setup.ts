@@ -28,10 +28,13 @@ const MetaSetupSchema = z.object({
   token: z.string().min(20).max(4096),
   appId: z.string().regex(/^\d{5,32}$/),
   appSecret: z.string().min(8).max(1024),
-  verifyToken: z.string().min(16).max(512),
+  // A Meta exige que o valor informado na validação seja idêntico ao configurado,
+  // mas não estabelece um comprimento mínimo de 16 caracteres. Instalações
+  // existentes podem usar tokens menores e continuam válidas.
+  verifyToken: z.string().min(1).max(512),
   phoneId: z.string().regex(/^\d{5,32}$/),
   wabaId: z.string().regex(/^\d{5,32}$/),
-  graphVersion: z.string().regex(/^v\d+\.\d+$/).default("v25.0"),
+  graphVersion: z.string().regex(/^v\d+\.\d+$/).default("v26.0"),
 });
 
 const TestMessageSchema = z.object({
@@ -87,6 +90,10 @@ export function workflowProbeStatusOk(result: { status: string; output?: unknown
   return result.output === undefined || workflowProbeOutputOk(result.output);
 }
 
+export function workflowProbeStatusIsTerminalFailure(status: string): boolean {
+  return status === "errored" || status === "terminated";
+}
+
 async function probeWorkflow(workflow: Workflow<{ probe: string }>): Promise<boolean> {
   try {
     const instance = await workflow.create({
@@ -97,7 +104,11 @@ async function probeWorkflow(workflow: Workflow<{ probe: string }>): Promise<boo
     for (let attempt = 0; attempt < 18; attempt++) {
       const result = await instance.status();
       if (result.status === "complete") return workflowProbeStatusOk(result);
-      if (["errored", "terminated", "unknown"].includes(result.status)) return false;
+      // Em contas recém-inicializadas, a API pode devolver `unknown` por alguns
+      // segundos enquanto a instância é materializada. Esse estado é
+      // transitório: continue consultando até conclusão, falha terminal ou
+      // esgotamento do prazo finito acima.
+      if (workflowProbeStatusIsTerminalFailure(result.status)) return false;
       await scheduler.wait(Math.min(250 * (2 ** attempt), 4_000));
     }
     return false;
@@ -169,6 +180,15 @@ async function setupState(env: Env) {
   ]);
   const rotationStatus = rotationInfo.status;
   const status = Object.fromEntries(checks.map((check) => [check.id, check]));
+  const cronResultRaw = await settingsDb(env.DB).get("cron_last_result");
+  let cronResult: { status?: string; startedAt?: string; finishedAt?: string; failures?: unknown } | null = null;
+  try { cronResult = cronResultRaw ? JSON.parse(cronResultRaw) : null; } catch { /* Registro inválido não comprova saúde. */ }
+  const cronConfiguredRecently = status.cron_config?.status === "passed" && isRecent(status.cron_config.checked_at, 30 * 60 * 1000);
+  const cronCompletedRecently = cronResult?.status === "succeeded" && isRecent(cronResult.finishedAt, 30 * 60 * 1000);
+  const cronState = cronCompletedRecently ? "healthy"
+    : cronResult?.status === "failed" ? "failed"
+    : cronConfiguredRecently ? "waiting"
+    : cronResult || cronLastRun || status.cron_config ? "delayed" : "unconfirmed";
   const infrastructure = {
     database: databaseOk,
     media: mediaOk,
@@ -180,15 +200,13 @@ async function setupState(env: Env) {
     rateLimit: rateLimitOk,
     workersAi: Boolean(env.AI),
     aiSearch: Boolean(env.AI_SEARCH),
-    cron: (status.cron_config?.status === "passed" && isRecent(status.cron_config.checked_at, 30 * 60 * 1000))
-      || isRecent(cronLastRun, 30 * 60 * 1000),
+    cron: cronState === "healthy" || cronState === "waiting",
   };
   const requiredInfrastructure = Object.entries(infrastructure)
     .filter(([name]) => !["workersAi", "aiSearch"].includes(name))
     .every(([, ready]) => ready);
   const persistedComplete = (await settingsDb(env.DB).get("setup_complete")) === "true";
-  const complete = persistedComplete
-    && requiredInfrastructure
+  const healthy = requiredInfrastructure
     && hasValidVaultKey(env.SMARTZAP_VAULT_KEY)
     && rotationStatus === "idle"
     && Boolean(credentials)
@@ -197,6 +215,19 @@ async function setupState(env: Env) {
     && status.real_message?.status === "passed";
   return {
     infrastructure,
+    maintenance: {
+      state: cronState,
+      startedAt: cronResult?.startedAt ?? cronLastRun ?? null,
+      finishedAt: cronResult?.finishedAt ?? null,
+      failures: Array.isArray(cronResult?.failures) ? cronResult.failures.filter((failure) => [
+        "Atualização dos modelos de IA",
+        "Atualização dos status de mensagens",
+        "Recuperação de conversões pendentes",
+        "Conciliação de conversões",
+        "Atualização das informações de custos",
+        "A manutenção foi interrompida antes de concluir todas as etapas",
+      ].includes(failure)) : [],
+    },
     vault: {
       configured: hasValidVaultKey(env.SMARTZAP_VAULT_KEY),
       rotationReady: hasValidVaultKey(env.SMARTZAP_VAULT_KEY_NEXT),
@@ -210,7 +241,7 @@ async function setupState(env: Env) {
       phoneId: credentials?.phoneId ?? null,
       wabaId: credentials?.wabaId ?? null,
       callbackUrl: meta?.callbackUrl ?? null,
-      graphVersion: meta?.graphVersion ?? env.META_GRAPH_VERSION ?? "v25.0",
+      graphVersion: meta?.graphVersion ?? env.META_GRAPH_VERSION ?? "v26.0",
     },
     templates: { approved },
     checks: status,
@@ -225,7 +256,11 @@ async function setupState(env: Env) {
       updatedAt: releaseMetadata?.updated_at ?? null,
     },
     required: env.SETUP_REQUIRED === "true",
-    complete,
+    // A conclusão é um marco persistente: o endpoint /complete só a grava
+    // depois de validar todos os gates. Oscilações posteriores pertencem ao
+    // diagnóstico operacional e não devem reabrir o onboarding.
+    complete: persistedComplete,
+    healthy,
   };
 }
 
@@ -482,7 +517,7 @@ export const setupRoutes = new Hono<{ Bindings: Env }>()
     const messageId = await settingsDb(c.env.DB).get("setup_test_message_id");
     if (!messageId) return c.json({ status: "not_sent" });
     const { passed, statuses } = await reconcileSetupMessageDelivery(c.env.DB, messageId);
-    return c.json({ status: passed ? "read" : statuses.length ? "incomplete" : "sent", statuses: [...new Set(statuses)] });
+    return c.json({ status: passed ? (statuses.includes("read") ? "read" : "delivered") : statuses.length ? "incomplete" : "sent", statuses: [...new Set(statuses)] });
   })
   .post("/complete", async (c) => {
     const state = await setupState(c.env);

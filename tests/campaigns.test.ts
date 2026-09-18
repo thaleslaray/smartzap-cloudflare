@@ -738,6 +738,28 @@ describe('pause/resume/cancel (contrato com o binding de Workflows)', () => {
       warn.mockRestore()
     }
   })
+  it('cancela campanha agendada pela transição terminal', async () => {
+    const cdb = campaignsDb(env.DB)
+    const campaign = await cdb.create({ name: 'Agendada', template_name: 'promo_teste' })
+    await cdb.setWorkflowId(campaign.id, 'wf-scheduled')
+    await cdb.setStatus(campaign.id, 'scheduled')
+    await env.DB.prepare(
+      "INSERT INTO campaign_contacts(campaign_id, contact_id, phone) VALUES (?1, 'contact-1', '+5511999999999')",
+    ).bind(campaign.id).run()
+    const instance = {
+      pause: vi.fn(async () => {}),
+      resume: vi.fn(async () => {}),
+      terminate: vi.fn(async () => {}),
+    }
+
+    await expect(cancelCampaign(env.DB, { get: async () => instance }, campaign.id)).resolves.toEqual({ ok: true })
+    expect(instance.terminate).toHaveBeenCalledOnce()
+    expect((await cdb.get(campaign.id))?.status).toBe('cancelled')
+    await expect(
+      env.DB.prepare("SELECT status, error_code FROM campaign_contacts WHERE campaign_id = ?1")
+        .bind(campaign.id).first(),
+    ).resolves.toMatchObject({ status: 'skipped', error_code: 'CAMPAIGN_CANCELLED' })
+  })
   it('pause sem workflow ativo → 409', async () => {
     const cdb = campaignsDb(env.DB)
     const campaign = await cdb.create({ name: 'Sem WF', template_name: 'promo_teste' })

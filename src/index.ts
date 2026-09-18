@@ -21,6 +21,7 @@ import {
   sweepConversionOutbox,
   type ConversionQueueEvent,
 } from "./queue/conversion-consumer";
+import { reconcileAiModelCatalog } from "./ai/model-catalog";
 
 const app = createApp();
 
@@ -70,12 +71,19 @@ export async function processAutomationMessages(
   handler: (
     events: AutomationQueueEvent[],
     env: Env,
-  ) => Promise<void> = handleAutomationBatch,
+  ) => Promise<import("./ai/automation").AutomationEventResult[] | void> = handleAutomationBatch,
 ): Promise<void> {
   for (const message of messages) {
     try {
-      await handler([message.body], env);
-      message.ack();
+      const results = await handler([message.body], env);
+      const result = results?.[0];
+      if (result?.disposition === "retry") {
+        const delaySeconds = Math.min(
+          300,
+          5 * 2 ** Math.max(0, message.attempts - 1),
+        );
+        message.retry({ delaySeconds });
+      } else message.ack();
     } catch (error) {
       const delaySeconds = Math.min(
         300,
@@ -157,9 +165,30 @@ export default {
     await processWebhookMessages(batch.messages, env);
   },
   async scheduled(_event, env) {
-    await settingsDb(env.DB).set("cron_last_run", new Date().toISOString());
+    const startedAt = new Date().toISOString();
+    const failures: string[] = [];
+    const settings = settingsDb(env.DB);
+    await settings.set("cron_last_result", JSON.stringify({ status: "running", startedAt, finishedAt: null, failures: [] }));
+    await settings.set("cron_last_run", startedAt);
+    try {
+    try {
+      const catalog = await reconcileAiModelCatalog(env);
+      console.log(JSON.stringify({
+        level: "info",
+        msg: "catálogo OpenAI curado reconciliado pelo manifesto da release",
+        ...catalog,
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        level: "warn",
+        msg: "catálogo de modelos de IA não reconciliado",
+        error: redactOperationalDetail(error instanceof Error ? error.message : error),
+      }));
+      failures.push("Atualização dos modelos de IA");
+    }
     await ensureStatusEventReconciliationSchema(env.DB);
     const statusReconciliation = await reconcilePendingStatusEvents(env.DB);
+    if (statusReconciliation.errors) failures.push("Atualização dos status de mensagens");
     const fixed = await reconcileCampaignCounters(env.DB);
     try {
       const conversions = await sweepConversionOutbox(env);
@@ -177,9 +206,11 @@ export default {
           error instanceof Error ? error.message : error,
         ),
       }));
+      failures.push("Recuperação de conversões pendentes");
     }
     try {
       const reconciliation = await reconcileMetaConversions(env, { trigger: "cron" });
+      if (reconciliation.status !== "skipped" && reconciliation.status !== "succeeded") failures.push("Conciliação de conversões");
       if (reconciliation.status !== "skipped")
         console.log(JSON.stringify({
           level: reconciliation.status === "succeeded" ? "info" : "warn",
@@ -198,6 +229,7 @@ export default {
         msg: "reconciliador de conversões Meta falhou",
         error: redactOperationalDetail(error instanceof Error ? error.message : error),
       }));
+      failures.push("Conciliação de conversões");
     }
     const cleaned = await cleanupExpiredData(
       env.DB,
@@ -214,6 +246,7 @@ export default {
         msg: "pricing analytics não sincronizado",
         error: redactOperationalDetail(error instanceof Error ? error.message : error),
       }));
+      failures.push("Atualização das informações de custos");
     }
     const rateCard = await checkUpcomingRateCard(env);
     if (rateCard.required && !rateCard.covered)
@@ -257,6 +290,17 @@ export default {
           ...cleaned,
         }),
       );
+    } catch (error) {
+      failures.push("A manutenção foi interrompida antes de concluir todas as etapas");
+      throw error;
+    } finally {
+      await settings.set("cron_last_result", JSON.stringify({
+        status: failures.length ? "failed" : "succeeded",
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        failures,
+      }));
+    }
   },
 } satisfies ExportedHandler<Env, MetaWebhookEvent>;
 
