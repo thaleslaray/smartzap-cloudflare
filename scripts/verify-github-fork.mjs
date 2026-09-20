@@ -2,9 +2,10 @@ import { execFileSync } from "node:child_process";
 import {
   assertForkBranches,
   assertIndependentForkOwner,
+  assertMainProtection,
   assertTrueGitHubFork,
   githubForkTarget,
-  mainBranchProtection,
+  mainProtectionRequest,
   synchronizationRef,
 } from "./lib/github-fork.mjs";
 
@@ -18,7 +19,8 @@ function gh(args, options = {}) {
   return execFileSync("gh", args, {
     encoding: "utf8",
     env: { ...process.env, GH_PROMPT_DISABLED: "1" },
-    stdio: options.visible ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
+    input: options.input,
+    stdio: options.visible ? ["ignore", "inherit", "inherit"] : [options.input ? "pipe" : "ignore", "pipe", "pipe"],
   }).trim();
 }
 
@@ -29,13 +31,10 @@ function api(path, method = "GET", fields = []) {
   return output ? JSON.parse(output) : null;
 }
 
-function apiJson(path, method, body) {
-  const output = execFileSync("gh", ["api", path, "--method", method, "--input", "-"], {
-    encoding: "utf8",
-    env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+function apiWithBody(path, method, body) {
+  const output = gh(["api", path, "--method", method, "--input", "-"], {
     input: JSON.stringify(body),
-    stdio: ["pipe", "pipe", "pipe"],
-  }).trim();
+  });
   return output ? JSON.parse(output) : null;
 }
 
@@ -50,16 +49,18 @@ if (!branches.includes("upstream-sync") && prepare) {
   branches = api(`repos/${target}/branches?per_page=100`).map((branch) => branch.name);
 }
 
-if (protectMain) {
-  apiJson(`repos/${target}/branches/main/protection`, "PUT", mainBranchProtection());
-}
-
 const branchPolicy = assertForkBranches(branches);
+let protection = null;
+if (protectMain) {
+  apiWithBody(`repos/${target}/branches/main/protection`, "PUT", mainProtectionRequest());
+  protection = assertMainProtection(api(`repos/${target}/branches/main/protection`));
+}
 process.stdout.write(`${JSON.stringify({
   kind: "smartzap-github-fork-verification",
   verified: true,
   repository: verified,
   branches: branchPolicy,
   prepared: prepare,
-  mainProtected: protectMain,
+  protected: protectMain,
+  protection,
 }, null, 2)}\n`);

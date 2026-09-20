@@ -6,9 +6,12 @@ import { campaignsDb } from '../src/db/campaigns'
 import { campaignContactsDb } from '../src/db/campaign-contacts'
 import { contactsDb } from '../src/db/contacts'
 import { templatesDb } from '../src/db/templates'
+import { conversationsDb } from '../src/db/conversations'
 import { processWebhookMessages } from '../src/index'
 import { resolveAudience } from '../src/domain/audience'
 import { createApp } from '../src/api/router'
+import { whatsappChannelsDb } from '../src/db/whatsapp-channels'
+import { writeVaultJson } from '../src/security/vault'
 
 const WABA = '102290129340398'
 const PHONE_ID = '106540352242922'
@@ -19,6 +22,27 @@ const uniquePhone = () =>
   String(phoneSeq++).padStart(2, '0')
 const uniqueInboundPhone = () =>
   `+55119${String(Math.floor(Math.random() * 90_000_000) + 10_000_000)}`
+
+async function webhookAccountId() {
+  const accountId = `waba_${WABA}`
+  const channelId = `phone_${PHONE_ID}`
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name,authorization_status)
+       VALUES(?1,?2,'meta_credentials','active')
+       ON CONFLICT(waba_id) DO UPDATE SET authorization_status='active'`,
+    ).bind(accountId, WABA),
+    env.DB.prepare('UPDATE whatsapp_channels SET is_default=0 WHERE is_default=1'),
+    env.DB.prepare(
+      `INSERT INTO whatsapp_channels(
+         id,account_id,phone_number_id,connection_mode,is_default,status
+       ) VALUES(?1,?2,?3,'cloud_api_exclusive',1,'active')
+       ON CONFLICT(phone_number_id) DO UPDATE SET
+         account_id=excluded.account_id,is_default=1,status='active'`,
+    ).bind(channelId, accountId, PHONE_ID),
+  ])
+  return accountId
+}
 
 async function sign(secret: string, body: string | Uint8Array) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
@@ -58,7 +82,7 @@ function inboundPayload(messageId: string, from: string, body = 'Olá, preciso d
   }
 }
 
-async function enqueueOfficialWebhook(payload: unknown): Promise<MetaWebhookEvent> {
+async function enqueueOfficialWebhookBatch(payload: unknown): Promise<MetaWebhookEvent[]> {
   const body = JSON.stringify(payload)
   const sendBatch = vi.spyOn(env.WEBHOOK_QUEUE, 'sendBatch')
   try {
@@ -68,10 +92,14 @@ async function enqueueOfficialWebhook(payload: unknown): Promise<MetaWebhookEven
     })
     expect(response.status).toBe(200)
     expect(sendBatch).toHaveBeenCalledOnce()
-    return Array.from(sendBatch.mock.calls[0][0])[0].body as MetaWebhookEvent
+    return Array.from(sendBatch.mock.calls[0][0]).map((message) => message.body as MetaWebhookEvent)
   } finally {
     sendBatch.mockRestore()
   }
+}
+
+async function enqueueOfficialWebhook(payload: unknown): Promise<MetaWebhookEvent> {
+  return (await enqueueOfficialWebhookBatch(payload))[0]
 }
 
 function templateWebhook(field: string, value: Record<string, unknown>, time: number) {
@@ -93,6 +121,42 @@ describe('GET /webhook (verificação da Meta)', () => {
       'https://x.com/webhook?hub.mode=subscribe&hub.verify_token=errado&hub.challenge=42')
     expect(res.status).toBe(403)
     expect(await res.text()).not.toContain('42')
+  })
+
+  it('aceita Verify Token de um app secundário cadastrado', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const accountId = `account-verify-${suffix}`
+    const channelId = `channel-verify-${suffix}`
+    const vaultName = `meta_verify_${suffix}`
+    const verifyToken = `secondary-verify-${suffix}`
+    await writeVaultJson(env.DB, env.SMARTZAP_VAULT_KEY!, vaultName, {
+      token: `secondary-token-${suffix}`,
+      appId: `98765${Date.now().toString().slice(-6)}`,
+      appSecret: `secondary-secret-${suffix}`,
+      verifyToken,
+      callbackUrl: 'https://secondary.example/webhook',
+      graphVersion: 'v26.0',
+    })
+    await env.DB.batch([
+      env.DB.prepare(
+        'INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,?3)',
+      ).bind(accountId, `waba-verify-${suffix}`, vaultName),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status)
+         VALUES(?1,?2,?3,'active')`,
+      ).bind(channelId, accountId, `phone-verify-${suffix}`),
+    ])
+    try {
+      const response = await SELF.fetch(
+        `https://x.com/webhook?hub.mode=subscribe&hub.verify_token=${verifyToken}&hub.challenge=secondary`,
+      )
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe('secondary')
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+      await env.DB.prepare('DELETE FROM secret_vault WHERE name=?1').bind(vaultName).run()
+    }
   })
 })
 
@@ -140,6 +204,94 @@ describe('POST /webhook (fail-closed)', () => {
     expect(res.status).toBe(401)
     expect(sendBatch).not.toHaveBeenCalled()
     sendBatch.mockRestore()
+  })
+  it('aceita teste oficial assinado com WABA sintética sem enfileirar eventos', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const accountId = `account-meta-test-${suffix}`
+    const channelId = `channel-meta-test-${suffix}`
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name)
+         VALUES(?1,?2,'meta_credentials')`,
+      ).bind(accountId, `registered-meta-test-waba-${suffix}`),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status)
+         VALUES(?1,?2,?3,'active')`,
+      ).bind(channelId, accountId, `registered-meta-test-phone-${suffix}`),
+    ])
+    const payload = statusPayload('wamid.meta.synthetic-test', 'delivered')
+    payload.entry[0].id = 'synthetic-meta-test-waba'
+    const body = JSON.stringify(payload)
+    const sendBatch = vi.spyOn(env.WEBHOOK_QUEUE, 'sendBatch')
+    try {
+      const response = await SELF.fetch('https://x.com/webhook', {
+        method: 'POST', body,
+        headers: { 'x-hub-signature-256': await sign('dev-meta-secret', body) },
+      })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({
+        received: true, events: 0, ignored: 'unregistered_waba',
+      })
+      expect(sendBatch).not.toHaveBeenCalled()
+    } finally {
+      sendBatch.mockRestore()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+  it('aceita assinatura de um app secundário cadastrado e roteia seu número', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `waba-signature-${suffix}`
+    const phoneNumberId = `phone-signature-${suffix}`
+    const accountId = `account-signature-${suffix}`
+    const channelId = `channel-signature-${suffix}`
+    const vaultName = `meta_signature_${suffix}`
+    const appSecret = `secondary-app-secret-${suffix}`
+    await writeVaultJson(env.DB, env.SMARTZAP_VAULT_KEY!, vaultName, {
+      token: `secondary-token-${suffix}`,
+      appId: `87654${Date.now().toString().slice(-6)}`,
+      appSecret,
+      verifyToken: `secondary-verify-${suffix}`,
+      callbackUrl: 'https://secondary.example/webhook',
+      graphVersion: 'v26.0',
+    })
+    await env.DB.batch([
+      env.DB.prepare(
+        'INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,?3)',
+      ).bind(accountId, wabaId, vaultName),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status)
+         VALUES(?1,?2,?3,'active')`,
+      ).bind(channelId, accountId, phoneNumberId),
+    ])
+    const payload = statusPayload(`wamid.secondary.${suffix}`, 'delivered')
+    payload.entry[0].id = wabaId
+    payload.entry[0].changes[0].value.metadata.phone_number_id = phoneNumberId
+    const body = JSON.stringify(payload)
+    const sendBatch = vi.spyOn(env.WEBHOOK_QUEUE, 'sendBatch')
+    try {
+      const crossed = await SELF.fetch('https://x.com/webhook', {
+        method: 'POST', body,
+        headers: { 'x-hub-signature-256': await sign('dev-meta-secret', body) },
+      })
+      expect(crossed.status).toBe(401)
+      expect(sendBatch).not.toHaveBeenCalled()
+
+      const response = await SELF.fetch('https://x.com/webhook', {
+        method: 'POST', body,
+        headers: { 'x-hub-signature-256': await sign(appSecret, body) },
+      })
+      expect(response.status).toBe(200)
+      expect(sendBatch).toHaveBeenCalledOnce()
+      expect(Array.from(sendBatch.mock.calls[0][0])[0].body).toMatchObject({
+        kind: 'status', wabaId, phoneNumberId,
+      })
+    } finally {
+      sendBatch.mockRestore()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+      await env.DB.prepare('DELETE FROM secret_vault WHERE name=?1').bind(vaultName).run()
+    }
   })
   it('envelope oficial assinado → 200', async () => {
     const body = JSON.stringify(statusPayload('wamid.a', 'delivered'))
@@ -519,6 +671,117 @@ describe('POST /webhook (fail-closed)', () => {
       sendBatch.mockRestore()
     }
   })
+
+  it('produção aceita evento assinado de um segundo canal ativo registrado', async () => {
+    const wabaId = `waba-${crypto.randomUUID()}`
+    const phoneNumberId = `phone-${crypto.randomUUID()}`
+    const accountId = `account-${crypto.randomUUID()}`
+    const channelId = `channel-${crypto.randomUUID()}`
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name)
+         VALUES(?1,?2,'meta_credentials')`,
+      ).bind(accountId, wabaId),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels(id,account_id,phone_number_id,is_default,status)
+         VALUES(?1,?2,?3,0,'active')`,
+      ).bind(channelId, accountId, phoneNumberId),
+    ])
+    const payload = inboundPayload(
+      `wamid.${crypto.randomUUID()}`,
+      uniqueInboundPhone().replace('+', ''),
+    )
+    payload.entry[0].id = wabaId
+    payload.entry[0].changes[0].value.metadata.phone_number_id = phoneNumberId
+    const body = JSON.stringify(payload)
+    const productionEnv = {
+      ...env,
+      ENVIRONMENT: 'production',
+      META_EXPECTED_WABA_ID: 'default-waba',
+      META_EXPECTED_PHONE_ID: 'default-phone',
+    } as unknown as Env
+    const app = createApp()
+    const sendBatch = vi.spyOn(env.WEBHOOK_QUEUE, 'sendBatch')
+    try {
+      const response = await app.fetch(new Request('https://x.com/webhook', {
+        method: 'POST', body,
+        headers: { 'x-hub-signature-256': await sign('dev-meta-secret', body) },
+      }), productionEnv)
+      expect(response.status).toBe(200)
+      expect(sendBatch).toHaveBeenCalledOnce()
+      expect(Array.from(sendBatch.mock.calls[0][0])[0].body).toMatchObject({
+        wabaId,
+        phoneNumberId,
+      })
+    } finally {
+      sendBatch.mockRestore()
+    }
+  })
+
+  it('produção aceita reconexão de WABA registrada sem canal ativo e não ressuscita removido', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `waba-reconnect-${suffix}`
+    const accountId = `account-reconnect-${suffix}`
+    const disconnectedId = `channel-disconnected-${suffix}`
+    const offboardedId = `channel-offboarded-${suffix}`
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')",
+      ).bind(accountId, wabaId),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels
+           (id,account_id,phone_number_id,connection_mode,status)
+         VALUES(?1,?2,?3,'coexistence','disconnected')`,
+      ).bind(disconnectedId, accountId, `phone-disconnected-${suffix}`),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels
+           (id,account_id,phone_number_id,connection_mode,status)
+         VALUES(?1,?2,?3,'coexistence','offboarded')`,
+      ).bind(offboardedId, accountId, `phone-offboarded-${suffix}`),
+    ])
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [{
+        id: wabaId,
+        time: 1749416700,
+        changes: [{ field: 'account_update', value: { event: 'ACCOUNT_RECONNECTED' } }],
+      }],
+    }
+    const body = JSON.stringify(payload)
+    const productionEnv = {
+      ...env,
+      ENVIRONMENT: 'production',
+      META_EXPECTED_WABA_ID: 'default-waba',
+      META_EXPECTED_PHONE_ID: 'default-phone',
+    } as unknown as Env
+    const app = createApp()
+    const sendBatch = vi.spyOn(env.WEBHOOK_QUEUE, 'sendBatch')
+    try {
+      const response = await app.fetch(new Request('https://x.com/webhook', {
+        method: 'POST', body,
+        headers: { 'x-hub-signature-256': await sign('dev-meta-secret', body) },
+      }), productionEnv)
+      expect(response.status).toBe(200)
+      expect(sendBatch).toHaveBeenCalledOnce()
+      const event = Array.from(sendBatch.mock.calls[0][0])[0].body as MetaWebhookEvent
+      expect(event).toMatchObject({
+        kind: 'platform_event', wabaId, field: 'account_update',
+        summary: { event: 'ACCOUNT_RECONNECTED' },
+      })
+
+      await handleWebhookBatch([event], env)
+      expect((await env.DB.prepare(
+        'SELECT id,status,reconnected_at FROM whatsapp_channels WHERE account_id=?1 ORDER BY id',
+      ).bind(accountId).all()).results).toEqual([
+        { id: disconnectedId, status: 'active', reconnected_at: expect.any(String) },
+        { id: offboardedId, status: 'offboarded', reconnected_at: null },
+      ])
+    } finally {
+      sendBatch.mockRestore()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE account_id=?1').bind(accountId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
 })
 
 describe('handleWebhookBatch', () => {
@@ -527,16 +790,7 @@ describe('handleWebhookBatch', () => {
     const waId = phone.replace('+', '')
     const messageId = `wamid.${crypto.randomUUID()}`
     const mediaId = String(Date.now())
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO settings (key, value) VALUES ('whatsapp_phone_id', ?1)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-      ).bind(PHONE_ID),
-      env.DB.prepare(
-        `INSERT INTO settings (key, value) VALUES ('whatsapp_waba_id', ?1)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-      ).bind(WABA),
-    ])
+    await webhookAccountId()
     const event: MetaWebhookEvent = {
       kind: 'inbound_message', wabaId: WABA, phoneNumberId: PHONE_ID,
       message: {
@@ -791,7 +1045,7 @@ describe('handleWebhookBatch', () => {
     const metaId = String(Date.now() + 123)
     await templatesDb(env.DB).replaceFromMeta([{
       id: metaId, name, language: 'pt_BR', category: 'MARKETING', status: 'APPROVED', components: [],
-    }])
+    }], await webhookAccountId())
     const rejected = await enqueueOfficialWebhook(templateWebhook(
       'message_template_status_update',
       {
@@ -865,6 +1119,558 @@ describe('handleWebhookBatch', () => {
 })
 
 describe('consumer da Queue', () => {
+  it('sincroniza histórico coexistente sem criar não lidas nem acionar IA', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `51${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `52${Date.now().toString().slice(-8)}`
+    const businessPhone = `55115${Date.now().toString().slice(-8)}`
+    const contactPhone = `55116${Date.now().toString().slice(-8)}`
+    const accountId = `account_history_${suffix}`
+    const channelId = `channel_history_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status,history_sync_status) VALUES(?1,?2,?3,'coexistence','active','pending')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const outboundId = `wamid.history.out.${suffix}`
+    const inboundId = `wamid.history.in.${suffix}`
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'history', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: businessPhone, phone_number_id: phoneNumberId },
+        history: [{
+          metadata: { phase: 2, chunk_order: 3, progress: 100 },
+          threads: [{ id: contactPhone, messages: [
+            { from: businessPhone, to: contactPhone, id: outboundId, timestamp: '1749416300', type: 'text', text: { body: 'Histórico enviado' }, history_context: { status: 'READ' } },
+            { from: contactPhone, id: inboundId, timestamp: '1749416310', type: 'text', text: { body: 'Histórico recebido' }, history_context: { status: 'READ' } },
+          ] }],
+        }],
+      } }] }],
+    }
+    const automation = vi.spyOn(env.AUTOMATION_QUEUE, 'send')
+    try {
+      const events = await enqueueOfficialWebhookBatch(payload)
+      expect(events.map((event) => event.kind)).toEqual([
+        'history_progress', 'history_message', 'history_message',
+      ])
+      await handleWebhookBatch(events, env)
+      await handleWebhookBatch(events, env)
+
+      const contact = await contactsDb(env.DB).getByWaId(contactPhone)
+      const conversation = await env.DB.prepare(
+        'SELECT id,channel_id,unread_count,last_message_preview FROM conversations WHERE contact_id=?1 AND channel_id=?2',
+      ).bind(contact!.id, channelId).first<{ id: string; channel_id: string; unread_count: number; last_message_preview: string }>()
+      expect(conversation).toMatchObject({
+        channel_id: channelId, unread_count: 0, last_message_preview: 'Histórico recebido',
+      })
+      const messages = await env.DB.prepare(
+        'SELECT id,direction,text_body FROM conversation_messages WHERE conversation_id=?1 ORDER BY meta_timestamp',
+      ).bind(conversation!.id).all()
+      expect(messages.results).toEqual([
+        { id: outboundId, direction: 'outbound', text_body: 'Histórico enviado' },
+        { id: inboundId, direction: 'inbound', text_body: 'Histórico recebido' },
+      ])
+      expect(await env.DB.prepare(
+        'SELECT history_sync_status FROM whatsapp_channels WHERE id=?1',
+      ).bind(channelId).first()).toEqual({ history_sync_status: 'complete' })
+      expect(automation).not.toHaveBeenCalled()
+      await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contact!.id).run()
+    } finally {
+      automation.mockRestore()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('registra recusa de compartilhamento do histórico no canal coexistente', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `53${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `54${Date.now().toString().slice(-8)}`
+    const accountId = `account_history_denied_${suffix}`
+    const channelId = `channel_history_denied_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status,history_sync_status) VALUES(?1,?2,?3,'coexistence','active','pending')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'history', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        history: [{ errors: [{
+          code: 2593109,
+          title: 'History sync is turned off by the business from the WhatsApp Business App',
+          message: 'History sync is turned off by the business from the WhatsApp Business App',
+          error_data: { details: 'History sharing is turned off by the business' },
+        }] }],
+      } }] }],
+    }
+    try {
+      const events = await enqueueOfficialWebhookBatch(payload)
+      expect(events).toHaveLength(1)
+      expect(events[0]).toMatchObject({ kind: 'history_progress', error: { code: 2593109 } })
+      await handleWebhookBatch(events, env)
+      expect(await env.DB.prepare(
+        'SELECT history_sync_status,last_error FROM whatsapp_channels WHERE id=?1',
+      ).bind(channelId).first()).toMatchObject({
+        history_sync_status: 'failed',
+        last_error: expect.stringContaining('2593109'),
+      })
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('sincroniza contatos do WhatsApp Business App por canal sem inferir consentimento', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `55${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `56${Date.now().toString().slice(-8)}`
+    const contactPhone = `55118${Date.now().toString().slice(-8)}`
+    const accountId = `account_contact_sync_${suffix}`
+    const channelId = `channel_contact_sync_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status,contact_sync_status) VALUES(?1,?2,?3,'coexistence','active','pending')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const addPayload = {
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'smb_app_state_sync', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        state_sync: [{
+          type: 'contact', action: 'add',
+          contact: { full_name: 'Contato do celular', first_name: 'Contato', phone_number: contactPhone },
+          metadata: { timestamp: '1749416400' },
+        }],
+      } }] }],
+    }
+    try {
+      const events = await enqueueOfficialWebhookBatch(addPayload)
+      expect(events).toHaveLength(1)
+      expect(events[0]).toMatchObject({
+        kind: 'contact_sync', wabaId, phoneNumberId,
+        item: { action: 'add', contact: { phone_number: contactPhone } },
+      })
+      await handleWebhookBatch(events, env)
+      await handleWebhookBatch(events, env)
+
+      const contact = await contactsDb(env.DB).getByWaId(contactPhone)
+      expect(contact).toMatchObject({ name: 'Contato do celular', status: 'unknown' })
+      expect(await env.DB.prepare(
+        `SELECT state,display_name,source_updated_at FROM whatsapp_channel_contacts
+         WHERE channel_id=?1 AND contact_id=?2`,
+      ).bind(channelId, contact!.id).first()).toEqual({
+        state: 'active', display_name: 'Contato do celular',
+        source_updated_at: '2025-06-08T21:00:00.000Z',
+      })
+      expect(await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM contact_history_events WHERE contact_id=?1 AND event_type='whatsapp_app_contact_sync'",
+      ).bind(contact!.id).first()).toEqual({ n: 1 })
+      expect(await env.DB.prepare(
+        'SELECT contact_sync_status FROM whatsapp_channels WHERE id=?1',
+      ).bind(channelId).first()).toEqual({ contact_sync_status: 'complete' })
+      expect(await env.DB.prepare(
+        `SELECT raw FROM status_events WHERE event_kind='smb_app_state_sync'
+         AND channel_id=?1 LIMIT 1`,
+      ).bind(channelId).first<{ raw: string }>()).toEqual({
+        raw: JSON.stringify({ type: 'contact', action: 'add', timestamp: '1749416400' }),
+      })
+      await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contact!.id).run()
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('remoção na agenda preserva contato, conversa e consentimento do SmartZap', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `57${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `58${Date.now().toString().slice(-8)}`
+    const contactPhone = `55119${Date.now().toString().slice(-8)}`
+    const accountId = `account_contact_remove_${suffix}`
+    const channelId = `channel_contact_remove_${suffix}`
+    const contactId = `contact_remove_${suffix}`
+    const conversationId = `conversation_remove_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status,contact_sync_status) VALUES(?1,?2,?3,'coexistence','active','complete')")
+        .bind(channelId, accountId, phoneNumberId),
+      env.DB.prepare("INSERT INTO contacts(id,phone,name,status,wa_id) VALUES(?1,?2,'Nome administrado','opt_in',?3)")
+        .bind(contactId, `+${contactPhone}`, contactPhone),
+      env.DB.prepare('INSERT INTO conversations(id,contact_id,wa_id,channel_id) VALUES(?1,?2,?3,?4)')
+        .bind(conversationId, contactId, contactPhone, channelId),
+      env.DB.prepare("INSERT INTO whatsapp_channel_contacts(channel_id,contact_id,state,source_updated_at,display_name) VALUES(?1,?2,'active','2025-06-08T21:00:00.000Z','Nome do celular')")
+        .bind(channelId, contactId),
+    ])
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'smb_app_state_sync', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        state_sync: [{
+          type: 'contact', action: 'remove', contact: { phone_number: contactPhone },
+          metadata: { timestamp: '1749416500' },
+        }],
+      } }] }],
+    }
+    try {
+      const event = await enqueueOfficialWebhook(payload)
+      await handleWebhookBatch([event], env)
+      expect(await env.DB.prepare(
+        'SELECT name,status FROM contacts WHERE id=?1',
+      ).bind(contactId).first()).toEqual({ name: 'Nome administrado', status: 'opt_in' })
+      expect(await env.DB.prepare(
+        'SELECT id,channel_id FROM conversations WHERE id=?1',
+      ).bind(conversationId).first()).toEqual({ id: conversationId, channel_id: channelId })
+      expect(await env.DB.prepare(
+        'SELECT state,display_name FROM whatsapp_channel_contacts WHERE channel_id=?1 AND contact_id=?2',
+      ).bind(channelId, contactId).first()).toEqual({ state: 'removed', display_name: 'Nome do celular' })
+    } finally {
+      await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contactId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('rejeita sincronização de contatos em canal Cloud API exclusivo', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `59${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `60${Date.now().toString().slice(-8)}`
+    const accountId = `account_contact_exclusive_${suffix}`
+    const channelId = `channel_contact_exclusive_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status) VALUES(?1,?2,?3,'cloud_api_exclusive','active')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const body = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'smb_app_state_sync', value: {
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        state_sync: [{
+          type: 'contact', action: 'add',
+          contact: { full_name: 'Não deve entrar', phone_number: '5511987654321' },
+          metadata: { timestamp: '1749416400' },
+        }],
+      } }] }],
+    })
+    try {
+      const response = await SELF.fetch('https://x.com/webhook', {
+        method: 'POST', body,
+        headers: { 'x-hub-signature-256': await sign('dev-meta-secret', body) },
+      })
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({ error: 'evento Meta inválido' })
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('materializa smb_message_echoes no canal coexistente sem acionar IA', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `61${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `62${Date.now().toString().slice(-8)}`
+    const accountId = `account_echo_${suffix}`
+    const channelId = `channel_echo_${suffix}`
+    const recipient = `55117${Date.now().toString().slice(-8)}`
+    const messageId = `wamid.echo.${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status) VALUES(?1,?2,?3,'coexistence','active')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'smb_message_echoes', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        message_echoes: [{
+          from: '551140403030', to: recipient, id: messageId,
+          timestamp: '1749416383', type: 'text', text: { body: 'Mensagem enviada no aplicativo' },
+        }],
+      } }] }],
+    }
+    const automation = vi.spyOn(env.AUTOMATION_QUEUE, 'send')
+    try {
+      const event = await enqueueOfficialWebhook(payload)
+      expect(event).toMatchObject({
+        kind: 'message_echo', wabaId, phoneNumberId,
+        message: { id: messageId, to: recipient, textBody: 'Mensagem enviada no aplicativo' },
+      })
+      await handleWebhookBatch([event], env)
+      await handleWebhookBatch([event], env)
+
+      const contact = await contactsDb(env.DB).getByWaId(recipient)
+      expect(contact?.status).toBe('unknown')
+      const conversation = await env.DB.prepare(
+        'SELECT id,channel_id,unread_count,last_message_preview FROM conversations WHERE contact_id=?1 AND channel_id=?2',
+      ).bind(contact!.id, channelId).first<{ id: string; channel_id: string; unread_count: number; last_message_preview: string }>()
+      expect(conversation).toMatchObject({
+        channel_id: channelId, unread_count: 0, last_message_preview: 'Mensagem enviada no aplicativo',
+      })
+      expect(await env.DB.prepare(
+        'SELECT direction,channel_id,phone_number_id,text_body FROM conversation_messages WHERE id=?1',
+      ).bind(messageId).first()).toEqual({
+        direction: 'outbound', channel_id: channelId, phone_number_id: phoneNumberId,
+        text_body: 'Mensagem enviada no aplicativo',
+      })
+      expect(await env.DB.prepare(
+        'SELECT COUNT(*) AS n FROM conversation_messages WHERE id=?1',
+      ).bind(messageId).first()).toEqual({ n: 1 })
+      expect(automation).not.toHaveBeenCalled()
+      await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contact!.id).run()
+    } finally {
+      automation.mockRestore()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('aplica edição e revogação do aplicativo sobre a mensagem original sem duplicar', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `65${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `66${Date.now().toString().slice(-8)}`
+    const accountId = `account_mutation_${suffix}`
+    const channelId = `channel_mutation_${suffix}`
+    const recipient = `55116${Date.now().toString().slice(-8)}`
+    const originalId = `wamid.original.${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status) VALUES(?1,?2,?3,'coexistence','active')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const envelope = (messageEcho: Record<string, unknown>) => ({
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'smb_message_echoes', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        message_echoes: [messageEcho],
+      } }] }],
+    })
+    try {
+      const original = await enqueueOfficialWebhook(envelope({
+        from: '551140403030', to: recipient, id: originalId,
+        timestamp: '1749416383', type: 'text', text: { body: 'Texto original' },
+      }))
+      await handleWebhookBatch([original], env)
+      const edit = await enqueueOfficialWebhook(envelope({
+        from: '551140403030', to: recipient, id: `wamid.edit.${suffix}`,
+        timestamp: '1749416483', type: 'edit', edit: {
+          original_message_id: originalId,
+          message: { type: 'text', text: { body: 'Texto corrigido' } },
+        },
+      }))
+      expect(edit).toMatchObject({
+        kind: 'message_mutation',
+        mutation: { action: 'edit', direction: 'outbound', originalMessageId: originalId },
+      })
+      await handleWebhookBatch([edit], env)
+      await handleWebhookBatch([edit], env)
+      expect(await env.DB.prepare(
+        'SELECT message_type,text_body,edited_at,revoked_at FROM conversation_messages WHERE id=?1',
+      ).bind(originalId).first()).toEqual({
+        message_type: 'text', text_body: 'Texto corrigido',
+        edited_at: 1749416483, revoked_at: null,
+      })
+      expect(await env.DB.prepare(
+        'SELECT COUNT(*) AS n FROM conversation_messages WHERE channel_id=?1',
+      ).bind(channelId).first()).toEqual({ n: 1 })
+
+      const revoke = await enqueueOfficialWebhook(envelope({
+        from: '551140403030', to: recipient, id: `wamid.revoke.${suffix}`,
+        timestamp: '1749416583', type: 'revoke',
+        revoke: { original_message_id: originalId },
+      }))
+      await handleWebhookBatch([revoke], env)
+      expect(await env.DB.prepare(
+        'SELECT message_type,text_body,edited_at,revoked_at FROM conversation_messages WHERE id=?1',
+      ).bind(originalId).first()).toEqual({
+        message_type: 'revoked', text_body: null,
+        edited_at: 1749416483, revoked_at: 1749416583,
+      })
+      const conversation = await env.DB.prepare(
+        'SELECT last_message_preview FROM conversations WHERE channel_id=?1',
+      ).bind(channelId).first()
+      expect(conversation).toEqual({ last_message_preview: '[Mensagem apagada]' })
+      expect(await env.DB.prepare(
+        'SELECT COUNT(*) AS n FROM status_events WHERE channel_id=?1 AND event_kind IN (\'message_edit\',\'message_revoke\')',
+      ).bind(channelId).first()).toEqual({ n: 2 })
+      const contact = await contactsDb(env.DB).getByWaId(recipient)
+      await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contact!.id).run()
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('aplica edição inbound somente à mensagem original do canal coexistente', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `67${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `68${Date.now().toString().slice(-8)}`
+    const accountId = `account_inbound_edit_${suffix}`
+    const channelId = `channel_inbound_edit_${suffix}`
+    const sender = `55117${Date.now().toString().slice(-8)}`
+    const originalId = `wamid.inbound.original.${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status) VALUES(?1,?2,?3,'coexistence','active')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const envelope = (message: Record<string, unknown>) => ({
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'messages', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        contacts: [{ profile: { name: 'Pessoa' }, wa_id: sender }],
+        messages: [message],
+      } }] }],
+    })
+    try {
+      const original = await enqueueOfficialWebhook(envelope({
+        from: sender, id: originalId, timestamp: '1749416383',
+        type: 'text', text: { body: 'Pedido errado' },
+      }))
+      await handleWebhookBatch([original], env)
+      const edit = await enqueueOfficialWebhook(envelope({
+        from: sender, id: `wamid.inbound.edit.${suffix}`, timestamp: '1749416483',
+        type: 'edit', edit: {
+          original_message_id: originalId,
+          message: { type: 'text', text: { body: 'Pedido correto' } },
+        },
+      }))
+      await handleWebhookBatch([edit], env)
+      expect(await env.DB.prepare(
+        'SELECT text_body,edited_at,direction,channel_id FROM conversation_messages WHERE id=?1',
+      ).bind(originalId).first()).toEqual({
+        text_body: 'Pedido correto', edited_at: 1749416483,
+        direction: 'inbound', channel_id: channelId,
+      })
+      expect(await env.DB.prepare(
+        'SELECT unread_count,last_message_preview FROM conversations WHERE channel_id=?1',
+      ).bind(channelId).first()).toEqual({ unread_count: 1, last_message_preview: 'Pedido correto' })
+      const contact = await contactsDb(env.DB).getByWaId(sender)
+      await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contact!.id).run()
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('rejeita smb_message_echoes associado a canal Cloud API exclusivo', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `63${Date.now().toString().slice(-8)}`
+    const phoneNumberId = `64${Date.now().toString().slice(-8)}`
+    const accountId = `account_echo_exclusive_${suffix}`
+    const channelId = `channel_echo_exclusive_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,connection_mode,status) VALUES(?1,?2,?3,'cloud_api_exclusive','active')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const payload = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{ field: 'smb_message_echoes', value: {
+        messaging_product: 'whatsapp',
+        metadata: { display_phone_number: '551140403030', phone_number_id: phoneNumberId },
+        message_echoes: [{
+          from: '551140403030', to: '5511987654321', id: `wamid.echo.reject.${suffix}`,
+          timestamp: '1749416383', type: 'text', text: { body: 'Não deve entrar' },
+        }],
+      } }] }],
+    })
+    try {
+      const response = await SELF.fetch('https://x.com/webhook', {
+        method: 'POST', body: payload,
+        headers: { 'x-hub-signature-256': await sign('dev-meta-secret', payload) },
+      })
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({ error: 'evento Meta inválido' })
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('mantém conversas separadas por canal para o mesmo contato canônico', async () => {
+    await webhookAccountId()
+    const defaultChannel = await whatsappChannelsDb(env.DB).getDefault()
+    if (!defaultChannel) throw new Error('canal padrão ausente')
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const accountId = `account_conversation_${suffix}`
+    const channelId = `channel_conversation_${suffix}`
+    const phoneNumberId = `77${Date.now().toString().slice(-8)}`
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)")
+        .bind(accountId, `88${Date.now().toString().slice(-8)}`),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const digits = `55119${Date.now().toString().slice(-8)}`
+    const contact = await contactsDb(env.DB).ensureInboundContact({ phone: `+${digits}`, waId: digits })
+    const first = await conversationsDb(env.DB).ingestInbound(contact, {
+      id: `wamid.channel.a.${suffix}`, phoneNumberId: defaultChannel.phoneNumberId,
+      channelId: defaultChannel.id, messageType: 'text', textBody: 'Canal A', timestamp: 100,
+    })
+    const second = await conversationsDb(env.DB).ingestInbound(contact, {
+      id: `wamid.channel.b.${suffix}`, phoneNumberId,
+      channelId, messageType: 'text', textBody: 'Canal B', timestamp: 101,
+    })
+    expect(second.conversationId).not.toBe(first.conversationId)
+    expect(await env.DB.prepare(
+      'SELECT id,channel_id FROM conversations WHERE contact_id=?1 ORDER BY channel_id',
+    ).bind(contact.id).all()).toMatchObject({ results: expect.arrayContaining([
+      { id: first.conversationId, channel_id: defaultChannel.id },
+      { id: second.conversationId, channel_id: channelId },
+    ]) })
+    await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contact.id).run()
+    await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+    await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+  })
+
+  it('filtra a Inbox pelo canal sem misturar conversas do mesmo contato', async () => {
+    await webhookAccountId()
+    const defaultChannel = await whatsappChannelsDb(env.DB).getDefault()
+    if (!defaultChannel) throw new Error('canal padrão ausente')
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const accountId = `account_inbox_filter_${suffix}`
+    const channelId = `channel_inbox_filter_${suffix}`
+    const phoneNumberId = `66${Date.now().toString().slice(-8)}`
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)")
+        .bind(accountId, `55${Date.now().toString().slice(-8)}`),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')")
+        .bind(channelId, accountId, phoneNumberId),
+    ])
+    const digits = `55118${Date.now().toString().slice(-8)}`
+    const contact = await contactsDb(env.DB).ensureInboundContact({ phone: `+${digits}`, waId: digits })
+    const first = await conversationsDb(env.DB).ingestInbound(contact, {
+      id: `wamid.inbox.filter.a.${suffix}`, phoneNumberId: defaultChannel.phoneNumberId,
+      channelId: defaultChannel.id, messageType: 'text', textBody: 'Canal padrão', timestamp: 200,
+    })
+    const second = await conversationsDb(env.DB).ingestInbound(contact, {
+      id: `wamid.inbox.filter.b.${suffix}`, phoneNumberId,
+      channelId, messageType: 'text', textBody: 'Canal filtrado', timestamp: 201,
+    })
+
+    const response = await SELF.fetch(
+      `https://x.com/api/conversations?channelId=${encodeURIComponent(channelId)}`,
+      { headers: { 'x-api-key': 'dev-api-key' } },
+    )
+    expect(response.status).toBe(200)
+    const body = await response.json() as { items: { id: string; channel_id: string | null }[] }
+    expect(body.items).toContainEqual(expect.objectContaining({ id: second.conversationId, channel_id: channelId }))
+    expect(body.items.some((item) => item.id === first.conversationId)).toBe(false)
+
+    await env.DB.prepare('DELETE FROM contacts WHERE id=?1').bind(contact.id).run()
+    await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+    await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+  })
+
   it('persiste a resposta nfm_reply de um MiniApp e a torna concluída', async () => {
     const flowId = crypto.randomUUID()
     await env.DB.prepare(
@@ -988,16 +1794,106 @@ describe('consumer da Queue', () => {
     expect(stored).toEqual({ tier: '0:500', tier_update_time: 100 })
   })
 
-  it('aceita webhook oficial de upgrade de throughput e registra a observação', async () => {
+  it('desconecta somente o canal indicado e reativa Coexistence no lifecycle oficial', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const wabaId = `71${Date.now().toString().slice(-8)}`
+    const accountId = `account_lifecycle_${suffix}`
+    const channelA = `channel_lifecycle_a_${suffix}`
+    const channelB = `channel_lifecycle_b_${suffix}`
+    const cloudChannel = `channel_lifecycle_cloud_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)').bind(accountId, wabaId),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,display_phone_number,connection_mode,status) VALUES(?1,?2,?3,'+55 11 4000-1001','coexistence','active')")
+        .bind(channelA, accountId, `72${Date.now().toString().slice(-8)}`),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,display_phone_number,connection_mode,status) VALUES(?1,?2,?3,'+55 11 4000-1002','coexistence','active')")
+        .bind(channelB, accountId, `73${Date.now().toString().slice(-8)}`),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,display_phone_number,connection_mode,status) VALUES(?1,?2,?3,'+55 11 4000-1003','cloud_api_exclusive','active')")
+        .bind(cloudChannel, accountId, `74${Date.now().toString().slice(-8)}`),
+    ])
+    const lifecyclePayload = (event: string, extra: Record<string, unknown> = {}) => ({
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, time: 1749416700, changes: [{
+        field: 'account_update', value: { event, ...extra },
+      }] }],
+    })
+    try {
+      const removed = await enqueueOfficialWebhook(lifecyclePayload('PARTNER_REMOVED', {
+        phone_number: '551140001001',
+        disconnection_info: { reason: 'CLIENT_INITIATED', initiated_by: 'BUSINESS' },
+      }))
+      expect(removed).toMatchObject({
+        kind: 'platform_event', field: 'account_update',
+        summary: {
+          event: 'PARTNER_REMOVED', phone_number: '551140001001',
+          disconnection_reason: 'CLIENT_INITIATED',
+          disconnection_initiated_by: 'BUSINESS',
+        },
+      })
+      await handleWebhookBatch([removed], env)
+      expect((await env.DB.prepare(
+        'SELECT id,status,last_error FROM whatsapp_channels WHERE account_id=?1 ORDER BY id',
+      ).bind(accountId).all()).results).toEqual([
+        { id: channelA, status: 'disconnected', last_error: 'CLIENT_INITIATED; iniciado por BUSINESS' },
+        { id: channelB, status: 'active', last_error: null },
+        { id: cloudChannel, status: 'active', last_error: null },
+      ])
+
+      const reconnected = await enqueueOfficialWebhook(lifecyclePayload('ACCOUNT_RECONNECTED'))
+      await handleWebhookBatch([reconnected], env)
+      expect((await env.DB.prepare(
+        'SELECT id,status,last_error,reconnected_at FROM whatsapp_channels WHERE account_id=?1 ORDER BY id',
+      ).bind(accountId).all()).results).toEqual([
+        { id: channelA, status: 'active', last_error: null, reconnected_at: expect.any(String) },
+        { id: channelB, status: 'active', last_error: null, reconnected_at: expect.any(String) },
+        { id: cloudChannel, status: 'active', last_error: null, reconnected_at: null },
+      ])
+
+      const offboarded = await enqueueOfficialWebhook(lifecyclePayload('ACCOUNT_OFFBOARDED'))
+      await handleWebhookBatch([offboarded], env)
+      expect((await env.DB.prepare(
+        'SELECT id,status,offboarded_at FROM whatsapp_channels WHERE account_id=?1 ORDER BY id',
+      ).bind(accountId).all()).results).toEqual([
+        { id: channelA, status: 'disconnected', offboarded_at: expect.any(String) },
+        { id: channelB, status: 'disconnected', offboarded_at: expect.any(String) },
+        { id: cloudChannel, status: 'active', offboarded_at: null },
+      ])
+    } finally {
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE account_id=?1').bind(accountId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('aceita webhook oficial de upgrade de throughput e atualiza somente o número observado', async () => {
+    const suffix = String(Math.floor(1_000_000_000 + Math.random() * 8_999_999_999))
+    const wabaId = `92${suffix}`
+    const accountId = `throughput-account-${suffix}`
+    const channelA = `throughput-channel-a-${suffix}`
+    const channelB = `throughput-channel-b-${suffix}`
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')",
+      ).bind(accountId, wabaId),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels
+         (id,account_id,phone_number_id,display_phone_number,status,throughput)
+         VALUES(?1,?2,?3,'+55 11 4000-3001','active',80)`,
+      ).bind(channelA, accountId, `85${suffix}`),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels
+         (id,account_id,phone_number_id,display_phone_number,status,throughput)
+         VALUES(?1,?2,?3,'+55 11 4000-3002','active',80)`,
+      ).bind(channelB, accountId, `86${suffix}`),
+    ])
     const payload = {
       object: 'whatsapp_business_account',
-      entry: [{ id: WABA, changes: [{
+      entry: [{ id: wabaId, changes: [{
         field: 'phone_number_quality_update',
         value: {
-          display_phone_number: '15550783881',
+          display_phone_number: '+55 11 4000-3002',
           event: 'THROUGHPUT_UPGRADE',
           current_limit: 'TIER_UNLIMITED',
           max_daily_conversations_per_business: 'TIER_UNLIMITED',
+          quality_score: 'GREEN',
         },
       }] }],
     }
@@ -1018,11 +1914,96 @@ describe('consumer da Queue', () => {
         },
       })
       await handleWebhookBatch([queued], env)
-      expect(await env.DB.prepare(
-        "SELECT value FROM settings WHERE key='meta_throughput_webhook_mps'",
-      ).first<{ value: string }>()).toEqual({ value: '1000' })
+      expect((await env.DB.prepare(
+        `SELECT id,throughput,messaging_limit,quality_rating
+         FROM whatsapp_channels WHERE account_id=?1 ORDER BY id`,
+      ).bind(accountId).all()).results).toEqual([
+        { id: channelA, throughput: 80, messaging_limit: null, quality_rating: null },
+        { id: channelB, throughput: 1000, messaging_limit: 'TIER_UNLIMITED', quality_rating: 'GREEN' },
+      ])
     } finally {
       sendBatch.mockRestore()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE account_id=?1').bind(accountId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
+  })
+
+  it('aplica nome aprovado somente ao número observado na WABA', async () => {
+    const suffix = String(Math.floor(1_000_000_000 + Math.random() * 8_999_999_999))
+    const wabaId = `93${suffix}`
+    const accountId = `display-name-account-${suffix}`
+    const channelA = `display-name-channel-a-${suffix}`
+    const channelB = `display-name-channel-b-${suffix}`
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')",
+      ).bind(accountId, wabaId),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels
+         (id,account_id,phone_number_id,display_phone_number,display_name,status)
+         VALUES(?1,?2,?3,'+55 11 4000-4001','Nome A','active')`,
+      ).bind(channelA, accountId, `87${suffix}`),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels
+         (id,account_id,phone_number_id,display_phone_number,display_name,status)
+         VALUES(?1,?2,?3,'+55 11 4000-4002','Nome B','active')`,
+      ).bind(channelB, accountId, `88${suffix}`),
+    ])
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [{ id: wabaId, changes: [{
+        field: 'phone_number_name_update',
+        value: {
+          display_phone_number: '+55 11 4000-4002',
+          decision: 'APPROVED',
+          requested_verified_name: 'Nome B aprovado',
+          rejection_reason: null,
+        },
+      }] }],
+    }
+    const body = JSON.stringify(payload)
+    const sendBatch = vi.spyOn(env.WEBHOOK_QUEUE, 'sendBatch')
+    try {
+      const res = await SELF.fetch('https://x.com/webhook', {
+        method: 'POST', body,
+        headers: { 'x-hub-signature-256': await sign('dev-meta-secret', body) },
+      })
+      expect(res.status).toBe(200)
+      const queued = Array.from(sendBatch.mock.calls[0][0])[0].body as MetaWebhookEvent
+      expect(queued).toMatchObject({
+        kind: 'platform_event', field: 'phone_number_name_update',
+        summary: {
+          decision: 'APPROVED',
+          requested_verified_name: 'Nome B aprovado',
+          rejection_reason: null,
+        },
+      })
+      await handleWebhookBatch([queued], env)
+      expect((await env.DB.prepare(
+        `SELECT id,display_name FROM whatsapp_channels
+         WHERE account_id=?1 ORDER BY id`,
+      ).bind(accountId).all()).results).toEqual([
+        { id: channelA, display_name: 'Nome A' },
+        { id: channelB, display_name: 'Nome B aprovado' },
+      ])
+      await handleWebhookBatch([{
+        kind: 'platform_event',
+        wabaId,
+        field: 'phone_number_name_update',
+        summary: {
+          display_phone_number: '+55 11 4000-4002',
+          decision: 'REJECTED',
+          requested_verified_name: 'Nome recusado',
+          rejection_reason: 'NOT_REPRESENTING_BUSINESS',
+        },
+      }], env)
+      expect(await env.DB.prepare(
+        'SELECT display_name FROM whatsapp_channels WHERE id=?1',
+      ).bind(channelB).first()).toEqual({ display_name: 'Nome B aprovado' })
+    } finally {
+      sendBatch.mockRestore()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE account_id=?1').bind(accountId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
     }
   })
 
@@ -1030,15 +2011,17 @@ describe('consumer da Queue', () => {
     const templateName = `category_${crypto.randomUUID().slice(0, 8)}`
     const metaId = String(Date.now() + 7)
     const campaignId = crypto.randomUUID()
+    const accountId = await webhookAccountId()
+    const channelId = (await whatsappChannelsDb(env.DB).getDefault())!.id
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO templates(name,language,meta_id,category,status,components)
-         VALUES(?1,'pt_BR',?2,'UTILITY','APPROVED','[]')`,
-      ).bind(templateName, metaId),
+        `INSERT INTO templates(account_id,name,language,meta_id,category,status,components)
+         VALUES(?1,?2,'pt_BR',?3,'UTILITY','APPROVED','[]')`,
+      ).bind(accountId, templateName, metaId),
       env.DB.prepare(
-        `INSERT INTO campaigns(id,name,template_name,template_language,status)
-         VALUES(?1,'Categoria webhook',?2,'pt_BR','draft')`,
-      ).bind(campaignId, templateName),
+        `INSERT INTO campaigns(id,name,template_name,template_language,status,channel_id)
+         VALUES(?1,'Categoria webhook',?2,'pt_BR','draft',?3)`,
+      ).bind(campaignId, templateName, channelId),
       env.DB.prepare(
         `INSERT INTO campaign_cost_snapshots
          (id,campaign_id,state,amount,currency,source)
@@ -1097,7 +2080,7 @@ describe('consumer da Queue', () => {
     await templatesDb(env.DB).replaceFromMeta([{
       id: metaId, name, language: 'pt_BR', category: 'MARKETING',
       status: 'APPROVED', components: [], quality_score: { score: 'GREEN' },
-    }])
+    }], await webhookAccountId())
     const quality = async (score: 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN', time: number) =>
       enqueueOfficialWebhook(templateWebhook(
         'message_template_quality_update',
@@ -1121,23 +2104,28 @@ describe('consumer da Queue', () => {
   })
 
   it('sincroniza componentes pela Graph API e não repete a ação para duplicata', async () => {
+    const suffix = String(Math.floor(1_000_000_000 + Math.random() * 8_999_999_999))
+    const wabaId = `91${suffix}`
+    const phoneNumberId = `81${suffix}`
+    const accountId = `template-components-account-${suffix}`
+    const channelId = `template-components-channel-${suffix}`
     const name = `components_${crypto.randomUUID().slice(0, 8)}`
     const metaId = String(Date.now() + 27)
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name)
+         VALUES(?1,?2,'meta_credentials')`,
+      ).bind(accountId, wabaId),
+      env.DB.prepare(
+        `INSERT INTO whatsapp_channels(id,account_id,phone_number_id,is_default,status)
+         VALUES(?1,?2,?3,0,'active')`,
+      ).bind(channelId, accountId, phoneNumberId),
+    ])
     await templatesDb(env.DB).replaceFromMeta([{
       id: metaId, name, language: 'pt_BR', category: 'UTILITY',
       status: 'APPROVED', components: [{ type: 'BODY', text: 'Texto antigo' }],
-    }])
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO settings(key,value) VALUES('whatsapp_phone_id',?1)
-         ON CONFLICT(key) DO UPDATE SET value=?1`,
-      ).bind(PHONE_ID),
-      env.DB.prepare(
-        `INSERT INTO settings(key,value) VALUES('whatsapp_waba_id',?1)
-         ON CONFLICT(key) DO UPDATE SET value=?1`,
-      ).bind(WABA),
-    ])
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+    }], accountId)
+    const metaPayload = JSON.stringify({
       data: [{
         id: metaId, name, language: 'pt_BR', category: 'UTILITY', status: 'APPROVED',
         components: [
@@ -1146,9 +2134,11 @@ describe('consumer da Queue', () => {
         ],
         quality_score: { score: 'GREEN', date: '2026-08-03' },
       }],
-    }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(metaPayload, { status: 200, headers: { 'content-type': 'application/json' } }))
     try {
-      const event = await enqueueOfficialWebhook(templateWebhook(
+      const payload = templateWebhook(
         'message_template_components_update',
         {
           message_template_id: Number(metaId), message_template_name: name,
@@ -1161,15 +2151,22 @@ describe('consumer da Queue', () => {
           }],
         },
         400,
-      ))
+      )
+      payload.entry[0].id = wabaId
+      const event = await enqueueOfficialWebhook(payload)
       await handleWebhookBatch([event, event], env)
-      expect(fetchMock).toHaveBeenCalledOnce()
-      expect((await templatesDb(env.DB).get(name, 'pt_BR'))?.components).toEqual([
+      const templateReads = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes(`/${wabaId}/message_templates`))
+      expect(templateReads).toHaveLength(1)
+      expect((await templatesDb(env.DB).get(name, 'pt_BR', accountId))?.components).toEqual([
         { type: 'BODY', text: 'Texto atualizado pela Meta' },
         { type: 'BUTTONS', buttons: [{ type: 'PHONE_NUMBER', text: 'Ligar', phone_number: '+15550783881' }] },
       ])
     } finally {
       fetchMock.mockRestore()
+      await env.DB.prepare('DELETE FROM templates WHERE account_id=?1').bind(accountId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
     }
   })
 

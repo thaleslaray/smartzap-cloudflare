@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import {
   Calendar,
@@ -40,6 +41,14 @@ import {
 } from "../components/ui";
 import { CampaignOrganizationModal } from "../components/CampaignOrganizationModal";
 import { getCampaignDisplayStatus } from "../lib/campaign-status";
+import { api } from "../lib/api";
+
+type CampaignChannel = {
+  id: string;
+  displayName: string | null;
+  phoneNumber: string | null;
+  phoneNumberId: string;
+};
 
 const statusOptions = [
   ["", "Todos os Status"],
@@ -153,6 +162,68 @@ function StatusFilter({
               >
                 <span>{label}</span>
                 {active && <Check size={16} />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ChannelFilter({
+  value,
+  onChange,
+  channels,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  channels: CampaignChannel[];
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const selected = channels.find((channel) => channel.id === value);
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (!ref.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+
+  return (
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        className={`flex h-9 min-w-44 max-w-64 items-center justify-between gap-3 rounded-[10px] border bg-[var(--ds-bg-elevated)] px-3 text-sm font-medium ${value ? "border-primary-500/50 text-[var(--ds-text-primary)]" : "border-[var(--ds-border-default)] text-[var(--ds-text-secondary)]"} ${focusRing}`}
+      >
+        <span className="truncate">{selected?.displayName || selected?.phoneNumber || "Todos os números"}</span>
+        <ChevronDown size={16} className={`shrink-0 text-[var(--ds-text-muted)] transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open && (
+        <div role="menu" aria-label="Filtrar por número" className="absolute right-0 top-full z-[220] mt-2 w-[min(22rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-[var(--ds-border-default)] bg-[var(--ds-bg-elevated)] p-1 shadow-2xl">
+          <p className="px-3 pb-2 pt-2 text-xs font-medium uppercase tracking-wider text-[var(--ds-text-muted)]">Remetente</p>
+          {[{ id: "", displayName: "Todos os números", phoneNumber: null, phoneNumberId: "" }, ...channels].map((channel) => {
+            const active = channel.id === value;
+            return (
+              <button
+                key={channel.id || "all"}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                onClick={() => { onChange(channel.id); setOpen(false); }}
+                className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors ${active ? "bg-primary-500/10 text-primary-400" : "text-[var(--ds-text-primary)] hover:bg-[var(--ds-bg-hover)]"}`}
+              >
+                <span className="min-w-0">
+                  <span className="block truncate">{channel.displayName || channel.phoneNumber || channel.phoneNumberId}</span>
+                  {channel.id && channel.phoneNumber && channel.displayName && <span className="block truncate text-xs text-[var(--ds-text-muted)]">{channel.phoneNumber}</span>}
+                </span>
+                {active && <Check size={16} className="shrink-0" />}
               </button>
             );
           })}
@@ -700,12 +771,17 @@ export default function Campaigns() {
   const [status, setStatus] = useState("");
   const [folderId, setFolderId] = useState("");
   const [tagIds, setTagIds] = useState<string[]>([]);
+  const [channelId, setChannelId] = useState("");
   const [organizationOpen, setOrganizationOpen] = useState(false);
   const [organizationTab, setOrganizationTab] = useState<"folders" | "tags">("folders");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeleteConfirmation, setBulkDeleteConfirmation] = useState("");
-  const query = useCampaigns(search.trim(), page, status, folderId, tagIds);
+  const query = useCampaigns(search.trim(), page, status, folderId, tagIds, channelId);
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: CampaignChannel[] }>("/api/whatsapp-channels"),
+  });
   const folders = useCampaignFolders();
   const tags = useCampaignTags();
   const items = query.data?.items ?? [];
@@ -740,7 +816,7 @@ export default function Campaigns() {
   };
   const selectAllMatching = () => {
     selectionIdsQuery.mutate(
-      { q: search.trim(), status, folderId, tagIds },
+      { q: search.trim(), status, folderId, tagIds, channelId },
       { onSuccess: ({ ids }) => setSelectedIds(new Set(ids)) },
     );
   };
@@ -807,6 +883,14 @@ export default function Campaigns() {
               setStatus(value);
               resetPage();
             }}
+          />
+          <ChannelFilter
+            value={channelId}
+            onChange={(value) => {
+              setChannelId(value);
+              resetPage();
+            }}
+            channels={channels.data?.channels ?? []}
           />
           <FolderFilter
             value={folderId}
@@ -893,7 +977,7 @@ export default function Campaigns() {
                       Nenhuma campanha encontrada
                     </p>
                     <p className="mt-1 text-sm text-[var(--ds-text-muted)]">
-                      {search || status || folderId || tagIds.length
+                      {search || status || folderId || tagIds.length || channelId
                         ? "Tente ajustar os filtros ou buscar por outro termo"
                         : "Crie sua primeira campanha para começar"}
                     </p>

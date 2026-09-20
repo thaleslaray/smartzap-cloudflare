@@ -5,7 +5,7 @@ async function login(page: Page) {
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
 }
 
 async function expectNoHorizontalOverflow(page: Page) {
@@ -22,7 +22,12 @@ test("painel reconcilia mídia sem confundir agregado com match individual em de
     body: JSON.stringify({
       days: 30,
       state: "healthy",
-      configuration: { adAccountConfigured: true, adAccountSuffix: "1098", graphVersion: "v26.0" },
+      configuration: {
+        adAccountConfigured: true,
+        adAccountId: "100000000000003",
+        adAccountSuffix: "1098",
+        graphVersion: "v26.0",
+      },
       latestRun: { id: "run-e2e", status: "succeeded", error_detail: null, started_at: "2026-08-09 12:00:00", completed_at: "2026-08-09 12:00:01" },
       latestSuccessfulRun: { id: "run-e2e", status: "succeeded", insight_rows: 1, scope_start: "2026-05-12", scope_end: "2026-08-09", completed_at: "2026-08-09 12:00:01" },
       datasetQuality: { status: "not_applicable", detail: "Dataset Quality documenta métricas web; não é usado como EMQ do WhatsApp." },
@@ -63,6 +68,8 @@ test("painel reconcilia mídia sem confundir agregado com match individual em de
     await expect(page.getByText("Matched individualmente")).toBeVisible();
     await expect(page.getByText("Atribuído individualmente")).toBeVisible();
     await expect(page.getByText("Leads atribuídos no agregado")).toBeVisible();
+    await expect(page.getByLabel("Conta de anúncios desta WABA"))
+      .toHaveValue("100000000000003");
     await expectNoHorizontalOverflow(page);
   }
   const results = await new AxeBuilder({ page }).include("main").analyze();
@@ -201,7 +208,7 @@ test("Inbox registra QualifiedLead e Purchase com valor e moeda no contrato loca
 });
 
 test("assistente só oferece canário real após os pré-requisitos", async ({ page }) => {
-  await page.route("**/api/settings/health", (route) => route.fulfill({
+  await page.route("**/api/settings/health**", (route) => route.fulfill({
     contentType: "application/json",
     body: JSON.stringify({
       databaseOk: true,
@@ -234,7 +241,7 @@ test("assistente só oferece canário real após os pré-requisitos", async ({ p
       },
     }),
   }));
-  await page.route("**/api/conversions/diagnostics", (route) => route.fulfill({
+  await page.route("**/api/conversions/diagnostics**", (route) => route.fulfill({
     contentType: "application/json",
     body: JSON.stringify({
       enabled: false,
@@ -259,7 +266,7 @@ test("assistente só oferece canário real após os pré-requisitos", async ({ p
       message: "Execute e confirme o evento controlado antes de ativar conversões.",
     }),
   }));
-  await page.route("**/api/conversions/canary-candidates", (route) => route.fulfill({
+  await page.route("**/api/conversions/canary-candidates**", (route) => route.fulfill({
     contentType: "application/json",
     body: JSON.stringify({ items: [{
       id: "88888888-8888-4888-8888-888888888888",

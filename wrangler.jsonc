@@ -20,14 +20,14 @@
     "META_GRAPH_VERSION": "v25.0",
     "TURNSTILE_ENABLED": "false",
     "AI_ENABLED": "false",
-    "AI_MODEL": "@cf/openai/gpt-oss-20b",
     "AI_GATEWAY_ID": "smartzap",
-    "AI_PROVIDER_TIMEOUT_MS": "30000",
+    "AI_PROVIDER_TIMEOUT_MS": "45000",
     "AI_MAX_DRAFTS_PER_CONVERSATION_HOUR": "20",
     "AI_MAX_DRAFTS_PER_DAY": "200",
     "FLOW_DATA_API_VERSION": "3.0",
     "INBOX_SEND_ENABLED": "true",
-    "INBOX_AUTOMATION_ENABLED": "false"
+    "INBOX_AUTOMATION_ENABLED": "false",
+    "SMARTZAP_VERSION": "1.0.0-rc.66"
   },
   // O instalador solicita somente os dois segredos que não podem viver no D1.
   // Meta, IA, calendário e demais integrações são cadastrados depois em /setup.

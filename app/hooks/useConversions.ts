@@ -84,37 +84,40 @@ export type ConversionDiagnostics = {
   message: string;
 };
 
-export function useConversionDiagnostics() {
+const channelQuery = (channelId?: string) =>
+  channelId ? `?channelId=${encodeURIComponent(channelId)}` : "";
+
+export function useConversionDiagnostics(channelId?: string) {
   return useQuery({
-    queryKey: ["conversions", "diagnostics"],
-    queryFn: () => api<ConversionDiagnostics>("/api/conversions/diagnostics"),
+    queryKey: ["conversions", "diagnostics", channelId],
+    queryFn: () => api<ConversionDiagnostics>(`/api/conversions/diagnostics${channelQuery(channelId)}`),
     retry: false,
   });
 }
 
-export function useCreateConversionDataset() {
+export function useCreateConversionDataset(channelId?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => api<{ ok: true; datasetId: string }>(
-      "/api/conversions/dataset",
+      `/api/conversions/dataset${channelQuery(channelId)}`,
       { method: "POST", body: JSON.stringify({ confirm: true }) },
     ),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["conversions", "diagnostics"] }),
   });
 }
 
-export function useConversionCanaryCandidates(enabled: boolean) {
+export function useConversionCanaryCandidates(enabled: boolean, channelId?: string) {
   return useQuery({
-    queryKey: ["conversions", "canary-candidates"],
+    queryKey: ["conversions", "canary-candidates", channelId],
     queryFn: () => api<{ items: ConversationAttribution[] }>(
-      "/api/conversions/canary-candidates",
+      `/api/conversions/canary-candidates${channelQuery(channelId)}`,
     ),
     enabled,
     retry: false,
   });
 }
 
-export function useRunConversionCanary() {
+export function useRunConversionCanary(channelId?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: {
@@ -124,7 +127,7 @@ export function useRunConversionCanary() {
       ownBusinessDataConfirmed?: true;
       manageEventsAdvancedAccessConfirmed?: true;
     }) =>
-      api<{ ok: true; eventId: string; status: "pending" }>("/api/conversions/canary", {
+      api<{ ok: true; eventId: string; status: "pending" }>(`/api/conversions/canary${channelQuery(channelId)}`, {
         method: "POST",
         body: JSON.stringify({
           confirm: true,
@@ -136,7 +139,7 @@ export function useRunConversionCanary() {
   });
 }
 
-export function useSetConversionsEnabled() {
+export function useSetConversionsEnabled(channelId?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: {
@@ -147,7 +150,7 @@ export function useSetConversionsEnabled() {
       ownBusinessDataConfirmed?: true;
       manageEventsAdvancedAccessConfirmed?: true;
     }) => api<{ ok: true; enabled: boolean }>(
-      "/api/conversions/activation",
+      `/api/conversions/activation${channelQuery(channelId)}`,
       {
         method: "PUT",
         body: JSON.stringify(input.enabled
@@ -268,10 +271,12 @@ export type ConversionSummary = {
   } | null;
 };
 
-export function useConversionSummary(days: 7 | 30 | 90) {
+export function useConversionSummary(days: 7 | 30 | 90, channelId?: string) {
   return useQuery({
-    queryKey: ["conversions", "summary", days],
-    queryFn: () => api<ConversionSummary>(`/api/conversions/summary?days=${days}`),
+    queryKey: ["conversions", "summary", days, channelId],
+    queryFn: () => api<ConversionSummary>(
+      `/api/conversions/summary?days=${days}${channelId ? `&channelId=${encodeURIComponent(channelId)}` : ""}`,
+    ),
   });
 }
 
@@ -300,6 +305,7 @@ export type ConversionReconciliation = {
   state: "not_synced" | "attention" | "healthy";
   configuration: {
     adAccountConfigured: boolean;
+    adAccountId: string | null;
     adAccountSuffix: string | null;
     graphVersion: string | null;
   };
@@ -349,17 +355,17 @@ export type ConversionReconciliation = {
   }>;
 };
 
-export function useConversionReconciliation(days: 7 | 30 | 90) {
+export function useConversionReconciliation(days: 7 | 30 | 90, channelId?: string) {
   return useQuery({
-    queryKey: ["conversions", "reconciliation", days],
+    queryKey: ["conversions", "reconciliation", days, channelId],
     queryFn: () => api<ConversionReconciliation>(
-      `/api/conversions/reconciliation?days=${days}`,
+      `/api/conversions/reconciliation?days=${days}${channelId ? `&channelId=${encodeURIComponent(channelId)}` : ""}`,
     ),
     retry: false,
   });
 }
 
-export function useSyncConversionReconciliation() {
+export function useSyncConversionReconciliation(channelId?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => api<{
@@ -367,10 +373,24 @@ export function useSyncConversionReconciliation() {
       status: "succeeded";
       rows: number;
       pages: number;
-    }>("/api/conversions/reconciliation/sync", {
+    }>(`/api/conversions/reconciliation/sync${channelQuery(channelId)}`, {
       method: "POST",
       body: JSON.stringify({ confirm: true }),
     }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["conversions", "reconciliation"] }),
+  });
+}
+
+export function useSetConversionAdAccount(channelId?: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (adAccountId: string) => api<{ ok: true; adAccountId: string }>(
+      `/api/conversions/reconciliation/configuration${channelQuery(channelId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ confirm: true, adAccountId }),
+      },
+    ),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["conversions", "reconciliation"] }),
   });
 }

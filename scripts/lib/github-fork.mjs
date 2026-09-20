@@ -64,23 +64,34 @@ export function synchronizationRef(mainRef) {
   return { ref: "refs/heads/upstream-sync", sha };
 }
 
-export function mainBranchProtection() {
+export function mainProtectionRequest() {
   return {
     required_status_checks: { strict: true, contexts: ["validar"] },
     enforce_admins: true,
-    required_pull_request_reviews: {
-      dismiss_stale_reviews: true,
-      require_code_owner_reviews: false,
-      required_approving_review_count: 0,
-      require_last_push_approval: false,
-    },
+    required_pull_request_reviews: { required_approving_review_count: 0 },
     restrictions: null,
-    required_linear_history: true,
+    required_conversation_resolution: true,
     allow_force_pushes: false,
     allow_deletions: false,
-    block_creations: false,
-    required_conversation_resolution: true,
-    lock_branch: false,
-    allow_fork_syncing: true,
+  };
+}
+
+export function assertMainProtection(protection) {
+  const contexts = protection?.required_status_checks?.contexts || [];
+  const valid = contexts.includes("validar")
+    && protection?.required_status_checks?.strict === true
+    && protection?.enforce_admins?.enabled === true
+    && protection?.required_pull_request_reviews != null
+    && protection?.allow_force_pushes?.enabled === false
+    && protection?.allow_deletions?.enabled === false;
+  if (!valid) {
+    throw new Error("Proteção de main incompleta: exija PR, check validar e bloqueie force-push/exclusão.");
+  }
+  return {
+    branch: "main",
+    pullRequestRequired: true,
+    requiredCheck: "validar",
+    forcePushBlocked: true,
+    deletionBlocked: true,
   };
 }

@@ -4,10 +4,15 @@ import type { AiHistoryMessage } from "../ai/drafts";
 export type InboundMessageInput = {
   id: string;
   phoneNumberId: string;
+  channelId?: string;
   messageType: string;
   textBody?: string;
   content?: Record<string, unknown>;
   timestamp: number;
+};
+
+export type OutboundEchoInput = Omit<InboundMessageInput, "phoneNumberId"> & {
+  phoneNumberId: string;
 };
 
 export type AiDraftStatus =
@@ -40,6 +45,60 @@ export type AiDraft = {
 };
 
 export function conversationsDb(db: D1Database) {
+  async function ingestPassiveMessage(
+    contact: Contact,
+    input: OutboundEchoInput,
+    direction: "inbound" | "outbound",
+  ): Promise<{ conversationId: string; inserted: boolean }> {
+    if (!contact.wa_id) throw new Error("contato de histórico sem wa_id");
+    let conversation = await db.prepare(
+      `SELECT id FROM conversations
+       WHERE (contact_id=?1 OR wa_id=?2)
+         AND ((?3 IS NULL AND channel_id IS NULL) OR channel_id=?3)
+       LIMIT 1`,
+    ).bind(contact.id, contact.wa_id, input.channelId ?? null).first<{ id: string }>();
+    if (!conversation) {
+      const id = crypto.randomUUID();
+      await db.prepare(
+        `INSERT OR IGNORE INTO conversations (id,contact_id,wa_id,ai_agent_id,channel_id)
+         VALUES(?1,?2,?3,(SELECT id FROM ai_agents WHERE is_default=1 LIMIT 1),?4)`,
+      ).bind(id, contact.id, contact.wa_id, input.channelId ?? null).run();
+      conversation = await db.prepare(
+        `SELECT id FROM conversations
+         WHERE (contact_id=?1 OR wa_id=?2)
+           AND ((?3 IS NULL AND channel_id IS NULL) OR channel_id=?3)
+         LIMIT 1`,
+      ).bind(contact.id, contact.wa_id, input.channelId ?? null).first<{ id: string }>();
+    }
+    if (!conversation) throw new Error("não foi possível materializar a conversa histórica");
+    const serialized = input.content && Object.keys(input.content).length
+      ? JSON.stringify(input.content) : null;
+    const contentJson = serialized && serialized.length <= 8192
+      ? serialized : serialized ? JSON.stringify({ truncated: true }) : null;
+    const result = await db.prepare(
+      `INSERT OR IGNORE INTO conversation_messages
+       (id,conversation_id,contact_id,direction,message_type,text_body,content_json,
+        phone_number_id,meta_timestamp,channel_id)
+       VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)`,
+    ).bind(
+      input.id, conversation.id, contact.id, direction, input.messageType,
+      input.textBody?.slice(0, 4096) ?? null, contentJson,
+      input.phoneNumberId, input.timestamp, input.channelId ?? null,
+    ).run();
+    const inserted = result.meta.changes === 1;
+    if (inserted) {
+      const preview = (input.textBody?.trim() || `[${input.messageType}]`).slice(0, 240);
+      await db.prepare(
+        `UPDATE conversations SET
+           last_message_preview=CASE WHEN last_message_at IS NULL OR last_message_at<=?2 THEN ?3 ELSE last_message_preview END,
+           last_message_at=CASE WHEN last_message_at IS NULL OR last_message_at<=?2 THEN ?2 ELSE last_message_at END,
+           updated_at=datetime('now'),channel_id=COALESCE(?4,channel_id)
+         WHERE id=?1`,
+      ).bind(conversation.id, input.timestamp, preview, input.channelId ?? null).run();
+    }
+    return { conversationId: conversation.id, inserted };
+  }
+
   return {
     async ingestInbound(
       contact: Contact,
@@ -51,24 +110,30 @@ export function conversationsDb(db: D1Database) {
       if (!contact.wa_id) throw new Error("contato inbound sem wa_id");
       let conversation = await db
         .prepare(
-          "SELECT id FROM conversations WHERE contact_id = ?1 OR wa_id = ?2 LIMIT 1",
+          `SELECT id FROM conversations
+           WHERE (contact_id=?1 OR wa_id=?2)
+             AND ((?3 IS NULL AND channel_id IS NULL) OR channel_id=?3)
+           LIMIT 1`,
         )
-        .bind(contact.id, contact.wa_id)
+        .bind(contact.id, contact.wa_id, input.channelId ?? null)
         .first<{ id: string }>();
       if (!conversation) {
         const id = crypto.randomUUID();
         await db
           .prepare(
-            `INSERT OR IGNORE INTO conversations (id, contact_id, wa_id, ai_agent_id)
-           VALUES (?1, ?2, ?3, (SELECT id FROM ai_agents WHERE is_default=1 LIMIT 1))`,
+            `INSERT OR IGNORE INTO conversations (id, contact_id, wa_id, ai_agent_id, channel_id)
+           VALUES (?1, ?2, ?3, (SELECT id FROM ai_agents WHERE is_default=1 LIMIT 1), ?4)`,
           )
-          .bind(id, contact.id, contact.wa_id)
+          .bind(id, contact.id, contact.wa_id, input.channelId ?? null)
           .run();
         conversation = await db
           .prepare(
-            "SELECT id FROM conversations WHERE contact_id = ?1 OR wa_id = ?2 LIMIT 1",
+            `SELECT id FROM conversations
+             WHERE (contact_id=?1 OR wa_id=?2)
+               AND ((?3 IS NULL AND channel_id IS NULL) OR channel_id=?3)
+             LIMIT 1`,
           )
-          .bind(contact.id, contact.wa_id)
+          .bind(contact.id, contact.wa_id, input.channelId ?? null)
           .first<{ id: string }>();
       }
       if (!conversation)
@@ -88,8 +153,8 @@ export function conversationsDb(db: D1Database) {
         .prepare(
           `INSERT OR IGNORE INTO conversation_messages
            (id, conversation_id, contact_id, direction, message_type, text_body,
-            content_json, phone_number_id, meta_timestamp)
-         VALUES (?1, ?2, ?3, 'inbound', ?4, ?5, ?6, ?7, ?8)`,
+            content_json, phone_number_id, meta_timestamp, channel_id)
+         VALUES (?1, ?2, ?3, 'inbound', ?4, ?5, ?6, ?7, ?8, ?9)`,
         )
         .bind(
           input.id,
@@ -100,6 +165,7 @@ export function conversationsDb(db: D1Database) {
           contentJson,
           input.phoneNumberId,
           input.timestamp,
+          input.channelId ?? null,
         )
         .run();
       const inserted = result.meta.changes === 1;
@@ -117,12 +183,91 @@ export function conversationsDb(db: D1Database) {
                WHEN last_message_at IS NULL OR last_message_at <= ?2 THEN ?2
                ELSE last_message_at END,
              unread_count = unread_count + 1, updated_at = datetime('now')
+             ,channel_id = COALESCE(?4, channel_id)
            WHERE id = ?1`,
           )
-          .bind(conversation.id, input.timestamp, preview)
+          .bind(conversation.id, input.timestamp, preview, input.channelId ?? null)
           .run();
       }
       return { conversationId: conversation.id, inserted };
+    },
+
+    async ingestOutboundEcho(
+      contact: Contact,
+      input: OutboundEchoInput,
+    ): Promise<{ conversationId: string; inserted: boolean }> {
+      return ingestPassiveMessage(contact, input, "outbound");
+    },
+
+    async ingestHistoryMessage(
+      contact: Contact,
+      input: OutboundEchoInput,
+      direction: "inbound" | "outbound",
+    ): Promise<{ conversationId: string; inserted: boolean }> {
+      return ingestPassiveMessage(contact, input, direction);
+    },
+
+    async applyMessageMutation(input: {
+      originalMessageId: string;
+      channelId: string;
+      direction: "inbound" | "outbound";
+      action: "edit" | "revoke";
+      timestamp: number;
+      messageType?: string;
+      textBody?: string;
+      content?: Record<string, unknown>;
+    }): Promise<{ conversationId: string; changed: boolean } | null> {
+      const original = await db.prepare(
+        `SELECT conversation_id,last_mutation_at,revoked_at FROM conversation_messages
+         WHERE id=?1 AND channel_id=?2 AND direction=?3 LIMIT 1`,
+      ).bind(input.originalMessageId, input.channelId, input.direction).first<{
+        conversation_id: string;
+        last_mutation_at: number | null;
+        revoked_at: number | null;
+      }>();
+      if (!original) return null;
+      if ((original.last_mutation_at ?? -1) > input.timestamp)
+        return { conversationId: original.conversation_id, changed: false };
+      if (input.action === "edit" && original.revoked_at !== null)
+        return { conversationId: original.conversation_id, changed: false };
+      const serialized = input.content && Object.keys(input.content).length
+        ? JSON.stringify(input.content) : null;
+      const contentJson = serialized && serialized.length <= 8192
+        ? serialized : serialized ? JSON.stringify({ truncated: true }) : null;
+      const result = input.action === "edit"
+        ? await db.prepare(
+          `UPDATE conversation_messages SET message_type=?4,text_body=?5,content_json=?6,
+           edited_at=?7,last_mutation_at=?7
+           WHERE id=?1 AND channel_id=?2 AND direction=?3
+             AND revoked_at IS NULL AND (last_mutation_at IS NULL OR last_mutation_at<=?7)`,
+        ).bind(
+          input.originalMessageId, input.channelId, input.direction,
+          input.messageType, input.textBody?.slice(0, 4096) ?? null,
+          contentJson, input.timestamp,
+        ).run()
+        : await db.prepare(
+          `UPDATE conversation_messages SET message_type='revoked',text_body=NULL,
+           content_json=?4,revoked_at=?5,last_mutation_at=?5
+           WHERE id=?1 AND channel_id=?2 AND direction=?3
+             AND (last_mutation_at IS NULL OR last_mutation_at<=?5)`,
+        ).bind(
+          input.originalMessageId, input.channelId, input.direction,
+          JSON.stringify({ source: "whatsapp_message_revoke", revoked: true }),
+          input.timestamp,
+        ).run();
+      const changed = result.meta.changes === 1;
+      if (changed) await db.prepare(
+        `UPDATE conversations SET last_message_preview=COALESCE((
+           SELECT CASE
+             WHEN m.message_type='revoked' THEN '[Mensagem apagada]'
+             WHEN m.text_body IS NOT NULL AND trim(m.text_body)<>'' THEN substr(m.text_body,1,240)
+             ELSE '[' || m.message_type || ']'
+           END FROM conversation_messages m
+           WHERE m.conversation_id=?1
+           ORDER BY m.meta_timestamp DESC,m.id DESC LIMIT 1
+         ),last_message_preview),updated_at=datetime('now') WHERE id=?1`,
+      ).bind(original.conversation_id).run();
+      return { conversationId: original.conversation_id, changed };
     },
 
     async list(opts: {
@@ -130,6 +275,7 @@ export function conversationsDb(db: D1Database) {
       status?: "open" | "closed";
       mode?: "human" | "bot";
       labelId?: string;
+      channelId?: string;
       limit: number;
       offset: number;
     }) {
@@ -155,6 +301,10 @@ export function conversationsDb(db: D1Database) {
         clauses.push(
           `EXISTS (SELECT 1 FROM conversation_labels clf WHERE clf.conversation_id = v.id AND clf.label_id = ?${binds.length})`,
         );
+      }
+      if (opts.channelId) {
+        binds.push(opts.channelId);
+        clauses.push(`v.channel_id = ?${binds.length}`);
       }
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       const items = (
@@ -370,7 +520,7 @@ export function conversationsDb(db: D1Database) {
         await db
           .prepare(
             `SELECT m.id, m.direction, m.message_type, m.text_body, m.content_json,
-                m.meta_timestamp, m.read_at, m.received_at,
+                m.meta_timestamp, m.read_at, m.received_at,m.edited_at,m.revoked_at,
                 s.status AS delivery_status
          FROM conversation_messages m
          LEFT JOIN conversation_draft_sends s ON s.message_id = m.id
@@ -589,6 +739,20 @@ export function conversationsDb(db: D1Database) {
         )
         .bind(id, errorCode.slice(0, 64))
         .run();
+    },
+
+    async restartRetryableAiDraft(id: string): Promise<boolean> {
+      const result = await db
+        .prepare(
+          `UPDATE ai_drafts SET status = 'generating', error_code = NULL,
+           text_body = NULL, prompt_tokens = NULL, output_tokens = NULL,
+           updated_at = datetime('now')
+         WHERE id = ?1 AND status = 'failed'
+           AND error_code = 'automation_retryable'`,
+        )
+        .bind(id)
+        .run();
+      return result.meta.changes === 1;
     },
 
     async listAiDrafts(conversationId: string, limit = 20): Promise<AiDraft[]> {

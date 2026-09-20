@@ -10,3 +10,11 @@ export function assertTrueGitHubFork(repository: Record<string, any>, expectedOw
 export function assertForkBranches(branchNames: unknown[]): { production: "main"; synchronization: "upstream-sync" };
 export function synchronizationRef(mainRef: { object?: { sha?: string } }): { ref: "refs/heads/upstream-sync"; sha: string };
 export function mainBranchProtection(): Record<string, unknown>;
+export function mainProtectionRequest(): Record<string, unknown>;
+export function assertMainProtection(protection: Record<string, any>): {
+  branch: "main";
+  pullRequestRequired: true;
+  requiredCheck: "validar";
+  forcePushBlocked: true;
+  deletionBlocked: true;
+};

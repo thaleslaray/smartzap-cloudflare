@@ -9,7 +9,16 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { useDashboard } from "../hooks/useDashboard";
-import { PageError, PageLoading } from "../components/ui";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../lib/api";
+import { PageError, PageLoading, inputClass } from "../components/ui";
+
+type Channel = {
+  id: string;
+  displayName: string | null;
+  phoneNumber: string | null;
+  phoneNumberId: string;
+};
 
 const tones = {
   blue: "border-blue-500/20 bg-blue-500/15 text-blue-400",
@@ -20,7 +29,12 @@ const tones = {
 
 export default function Dashboard() {
   const [range, setRange] = useState<7 | 15 | 30>(7);
-  const query = useDashboard();
+  const [channelId, setChannelId] = useState("");
+  const query = useDashboard(channelId || undefined);
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: Channel[] }>("/api/whatsapp-channels"),
+  });
   if (query.isLoading) return <PageLoading label="Carregando dashboard…" />;
   if (query.error)
     return (
@@ -76,6 +90,19 @@ export default function Dashboard() {
           </p>
         </div>
         <div className="flex items-center gap-3">
+          <select
+            aria-label="Número do WhatsApp"
+            className={inputClass}
+            value={channelId}
+            onChange={(event) => setChannelId(event.target.value)}
+          >
+            <option value="">Todos os números</option>
+            {(channels.data?.channels ?? []).map((channel) => (
+              <option key={channel.id} value={channel.id}>
+                {channel.displayName || channel.phoneNumber || channel.phoneNumberId}
+              </option>
+            ))}
+          </select>
           <Link
             to="/analytics/conversions"
             className="inline-flex h-11 items-center justify-center rounded-lg border border-zinc-800 px-4 text-sm font-medium text-zinc-300 hover:border-zinc-600 hover:text-white"
@@ -85,7 +112,7 @@ export default function Dashboard() {
           <Link
             to="/campaigns/new"
             aria-label="Criar nova campanha rápida"
-            className="legacy-primary-action inline-flex h-11 items-center justify-center rounded-lg border px-4 text-sm font-semibold"
+            className="premium-primary inline-flex h-11 items-center justify-center rounded-xl border px-4 text-sm font-semibold"
           >
             Campanha Rápida
           </Link>

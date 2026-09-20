@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { gotoAuthedRoute, waitForAuthedAppReady } from "./support/navigation";
 
 const routes = [
-  "/",
+  "/dashboard",
   "/campaigns",
   "/campaigns/new",
   "/contacts",
@@ -36,7 +36,7 @@ async function login(page: Page) {
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await waitForAuthedAppReady(page);
 }
 

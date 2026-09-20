@@ -16,7 +16,7 @@ export function metaVerificationUnavailableMessage(
   meta: MetaVerificationContext,
 ): string {
   if (meta.verificationStatus === "credential_invalid") {
-    return "A Meta rejeitou a credencial. Corrija o token e execute o diagnóstico novamente.";
+    return "A Meta rejeitou uma credencial. Verifique o token de acesso e o App Secret do aplicativo e execute o diagnóstico novamente.";
   }
   if (meta.retryable && meta.code === 4) {
     return "Não foi possível verificar agora: o aplicativo atingiu temporariamente o limite de consultas da Meta. Nenhuma credencial foi declarada inválida. Tente novamente após o limite normalizar.";

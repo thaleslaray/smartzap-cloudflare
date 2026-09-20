@@ -1,5 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
-import { generateTemplateFactory } from "../src/ai/template-factory";
+import { generateTemplateFactory as generateTemplateFactoryRuntime } from "../src/ai/template-factory";
+
+const testExecution = vi.fn(async (env: Env) => ({
+    ai: env.AI,
+    config: {
+      enabled: env.AI_ENABLED === "true",
+      configured: Boolean(env.AI),
+      ready: env.AI_ENABLED === "true" && Boolean(env.AI),
+      model: "openai/gpt-5.6-sol",
+      gatewayId: "smartzap",
+      providerTimeoutMs: 30_000,
+    },
+    selection: {},
+  })) as never;
+const generateTemplateFactory = (
+  env: Env,
+  input: Parameters<typeof generateTemplateFactoryRuntime>[1],
+) => generateTemplateFactoryRuntime(env, input, testExecution);
 
 const source = "Fonte aprovada para a campanha com informações suficientes para gerar mensagens oficiais.";
 const generated = (overrides: Record<string, unknown> = {}) => ({
@@ -28,7 +45,7 @@ const input = (overrides: Partial<Parameters<typeof generateTemplateFactory>[1]>
   ...overrides,
 });
 
-describe("fábrica de templates com Workers AI", () => {
+describe("fábrica de templates com OpenAI via AI Gateway", () => {
   it("preserva respostas JSON maiores que 700 caracteres", async () => {
     const templates = Array.from({ length: 3 }, (_, index) => ({
       name: `campanha_${index + 1}`,

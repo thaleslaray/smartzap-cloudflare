@@ -6,7 +6,7 @@ import { campaignContactsDb } from '../src/db/campaign-contacts'
 import { resolveAudience } from '../src/domain/audience'
 import { segmentsDb } from '../src/db/segments'
 import { pricingDb } from '../src/db/pricing'
-import { cancelCampaign, pauseCampaign, resendSkippedContacts, resumeCampaign, startCampaignDispatch } from '../src/api/campaigns'
+import { cancelCampaign, pauseCampaign, resendSkippedContacts, resolveCampaignPricingCurrency, resumeCampaign, startCampaignDispatch } from '../src/api/campaigns'
 import { COUNTRY_DDI_OPTIONS, UF_PREFIXES } from '../app/lib/audience-geography'
 
 const AUTH = { 'x-api-key': 'dev-api-key', 'content-type': 'application/json' }
@@ -167,7 +167,107 @@ describe('resolveAudience', () => {
   })
 })
 
+describe('moeda de pricing por WABA', () => {
+  it('não reutiliza a moeda global entre contas distintas', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
+    const accountA = `currency-account-a-${suffix}`
+    const accountB = `currency-account-b-${suffix}`
+    const channelA = `currency-channel-a-${suffix}`
+    const channelB = `currency-channel-b-${suffix}`
+    const previousGlobal = await env.DB.prepare(
+      "SELECT value FROM settings WHERE key='pricing_currency'",
+    ).first<{ value: string }>()
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,?3)",
+      ).bind(accountA, `71${suffix}`, `currency-vault-a-${suffix}`),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,?3)",
+      ).bind(accountB, `72${suffix}`, `currency-vault-b-${suffix}`),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')",
+      ).bind(channelA, accountA, `81${suffix}`),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')",
+      ).bind(channelB, accountB, `82${suffix}`),
+      env.DB.prepare(
+        "INSERT INTO settings(key,value) VALUES(?1,'BRL'),(?2,'USD'),('pricing_currency','EUR') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      ).bind(`pricing_currency:${accountA}`, `pricing_currency:${accountB}`),
+    ])
+
+    try {
+      await expect(resolveCampaignPricingCurrency(env.DB, channelA)).resolves.toBe('BRL')
+      await expect(resolveCampaignPricingCurrency(env.DB, channelB)).resolves.toBe('USD')
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM whatsapp_channels WHERE id IN (?1,?2)")
+          .bind(channelA, channelB),
+        env.DB.prepare("DELETE FROM whatsapp_accounts WHERE id IN (?1,?2)")
+          .bind(accountA, accountB),
+        env.DB.prepare("DELETE FROM settings WHERE key IN (?1,?2)")
+          .bind(`pricing_currency:${accountA}`, `pricing_currency:${accountB}`),
+      ])
+      if (previousGlobal)
+        await env.DB.prepare(
+          "INSERT INTO settings(key,value) VALUES('pricing_currency',?1) ON CONFLICT(key) DO UPDATE SET value=?1",
+        ).bind(previousGlobal.value).run()
+      else await env.DB.prepare("DELETE FROM settings WHERE key='pricing_currency'").run()
+    }
+  })
+})
+
 describe('campaigns API', () => {
+  it('exige remetente explícito quando há múltiplos canais ativos', async () => {
+    const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+    const accountA = `account_campaign_a_${suffix}`
+    const accountB = `account_campaign_b_${suffix}`
+    const channelA = `channel_campaign_a_${suffix}`
+    const channelB = `channel_campaign_b_${suffix}`
+    const phoneA = `71${suffix.replace(/\D/g, '').padEnd(10, '1')}`
+    const phoneB = `72${suffix.replace(/\D/g, '').padEnd(10, '2')}`
+    const wabaA = `81${suffix.replace(/\D/g, '').padEnd(10, '3')}`
+    const wabaB = `82${suffix.replace(/\D/g, '').padEnd(10, '4')}`
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')`).bind(accountA, wabaA),
+      env.DB.prepare(`INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')`).bind(accountB, wabaB),
+      env.DB.prepare(`INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')`).bind(channelA, accountA, phoneA),
+      env.DB.prepare(`INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')`).bind(channelB, accountB, phoneB),
+      env.DB.prepare(`INSERT INTO templates(account_id,name,language,category,status,components) VALUES(?1,'promo_teste','pt_BR','MARKETING','APPROVED',?2)`).bind(accountA, JSON.stringify([{ type: 'BODY', text: 'Conta A' }])),
+      env.DB.prepare(`INSERT INTO templates(account_id,name,language,category,status,components) VALUES(?1,'promo_teste','pt_BR','MARKETING','APPROVED',?2)`).bind(accountB, JSON.stringify([{ type: 'BODY', text: 'Conta B' }])),
+    ])
+    try {
+      const missing = await SELF.fetch('https://x.com/api/campaigns', {
+        method: 'POST', headers: AUTH,
+        body: JSON.stringify({ name: 'Sem remetente', template_name: 'promo_teste', template_language: 'pt_BR' }),
+      })
+      expect(missing.status).toBe(409)
+      expect(await missing.json()).toMatchObject({ code: 'CAMPAIGN_CHANNEL_REQUIRED' })
+
+      const explicit = await SELF.fetch('https://x.com/api/campaigns', {
+        method: 'POST', headers: AUTH,
+        body: JSON.stringify({
+          name: 'Com remetente explícito', template_name: 'promo_teste',
+          template_language: 'pt_BR', channel_id: channelB,
+        }),
+      })
+      expect(explicit.status).toBe(201)
+      const campaign = await explicit.json() as { id: string; channel_id: string }
+      expect(campaign.channel_id).toBe(channelB)
+      const detail = await SELF.fetch(`https://x.com/api/campaigns/${campaign.id}`, { headers: AUTH })
+      expect(detail.status).toBe(200)
+      expect(await detail.json()).toMatchObject({
+        template: { components: [{ type: 'BODY', text: 'Conta B' }] },
+      })
+      await env.DB.prepare('DELETE FROM campaigns WHERE id=?1').bind(campaign.id).run()
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM templates WHERE account_id IN (?1,?2)').bind(accountA, accountB),
+        env.DB.prepare('DELETE FROM whatsapp_channels WHERE id IN (?1,?2)').bind(channelA, channelB),
+        env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id IN (?1,?2)').bind(accountA, accountB),
+      ])
+    }
+  })
+
   it('bloqueia template de autenticação antes de criar campanha', async () => {
     const templateName = `auth_campaign_${crypto.randomUUID()}`
     await env.DB.prepare(
@@ -267,6 +367,39 @@ describe('campaigns API', () => {
     expect(secondBody.items).toHaveLength(1)
     expect((await SELF.fetch('https://x.com/api/campaigns?status=arbitrary', { headers: AUTH })).status).toBe(400)
     expect((await SELF.fetch('https://x.com/api/campaigns?page=1000001', { headers: AUTH })).status).toBe(400)
+  })
+  it('filtra listagem e seleção em lote pelo canal remetente', async () => {
+    const suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+    const accountId = `account_campaign_filter_${suffix}`
+    const channelId = `channel_campaign_filter_${suffix}`
+    const marker = `channel-filter-${suffix}`
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO whatsapp_accounts(id,waba_id) VALUES(?1,?2)')
+        .bind(accountId, `91${Date.now().toString().slice(-8)}`),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')")
+        .bind(channelId, accountId, `92${Date.now().toString().slice(-8)}`),
+    ])
+    const cdb = campaignsDb(env.DB)
+    const selected = await cdb.create({ name: `${marker}-selecionada`, template_name: 'promo_teste', channel_id: channelId })
+    const other = await cdb.create({ name: `${marker}-outro-canal`, template_name: 'promo_teste' })
+    try {
+      const response = await SELF.fetch(
+        `https://x.com/api/campaigns?q=${marker}&channelId=${encodeURIComponent(channelId)}`,
+        { headers: AUTH },
+      )
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ total: 1, items: [{ id: selected.id, channel_id: channelId }] })
+
+      const ids = await SELF.fetch(
+        `https://x.com/api/campaigns/ids?q=${marker}&channelId=${encodeURIComponent(channelId)}`,
+        { headers: AUTH },
+      )
+      expect(await ids.json()).toEqual({ ids: [selected.id], total: 1 })
+    } finally {
+      await env.DB.prepare('DELETE FROM campaigns WHERE id IN (?1,?2)').bind(selected.id, other.id).run()
+      await env.DB.prepare('DELETE FROM whatsapp_channels WHERE id=?1').bind(channelId).run()
+      await env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id=?1').bind(accountId).run()
+    }
   })
   it('inclui campanhas concluídas com falhas no filtro operacional Falhou', async () => {
     const cdb = campaignsDb(env.DB)
@@ -631,9 +764,13 @@ describe('campaigns API', () => {
       expect(dispatch.status).toBe(409)
     } finally {
       vi.unstubAllGlobals()
-      await env.DB.prepare(
-        "DELETE FROM settings WHERE key IN ('whatsapp_phone_id', 'whatsapp_waba_id')"
-      ).run()
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM whatsapp_channels'),
+        env.DB.prepare('DELETE FROM whatsapp_accounts'),
+        env.DB.prepare(
+          "DELETE FROM settings WHERE key IN ('whatsapp_phone_id', 'whatsapp_waba_id')"
+        ),
+      ])
     }
   })
   it('salva e remove o agendamento enquanto a campanha ainda é rascunho', async () => {
@@ -737,6 +874,28 @@ describe('pause/resume/cancel (contrato com o binding de Workflows)', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+  it('cancela campanha agendada pela transição terminal', async () => {
+    const cdb = campaignsDb(env.DB)
+    const campaign = await cdb.create({ name: 'Agendada', template_name: 'promo_teste' })
+    await cdb.setWorkflowId(campaign.id, 'wf-scheduled')
+    await cdb.setStatus(campaign.id, 'scheduled')
+    await env.DB.prepare(
+      "INSERT INTO campaign_contacts(campaign_id, contact_id, phone) VALUES (?1, 'contact-1', '+5511999999999')",
+    ).bind(campaign.id).run()
+    const instance = {
+      pause: vi.fn(async () => {}),
+      resume: vi.fn(async () => {}),
+      terminate: vi.fn(async () => {}),
+    }
+
+    await expect(cancelCampaign(env.DB, { get: async () => instance }, campaign.id)).resolves.toEqual({ ok: true })
+    expect(instance.terminate).toHaveBeenCalledOnce()
+    expect((await cdb.get(campaign.id))?.status).toBe('cancelled')
+    await expect(
+      env.DB.prepare("SELECT status, error_code FROM campaign_contacts WHERE campaign_id = ?1")
+        .bind(campaign.id).first(),
+    ).resolves.toMatchObject({ status: 'skipped', error_code: 'CAMPAIGN_CANCELLED' })
   })
   it('pause sem workflow ativo → 409', async () => {
     const cdb = campaignsDb(env.DB)

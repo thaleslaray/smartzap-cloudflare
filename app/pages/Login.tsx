@@ -29,7 +29,7 @@ export default function Login() {
     : login.error?.message
   return (
     <div
-      className="legacy-app flex min-h-screen items-center justify-center bg-zinc-950 text-zinc-100"
+      className="premium-app flex min-h-screen items-center justify-center bg-zinc-950 text-zinc-100"
     >
       <div className="w-full max-w-[380px] px-4 sm:px-6">
         <div className="mb-7 flex flex-col items-center">

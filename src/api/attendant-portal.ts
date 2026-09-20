@@ -10,7 +10,10 @@ import {
   pilotLimit,
   PilotSafetyError,
 } from "../domain/pilot";
-import { getCredentials } from "../whatsapp/credentials";
+import {
+  getCredentialsForChannelId,
+  getCredentialsForPhoneNumber,
+} from "../whatsapp/credentials";
 import { whatsappClient } from "../whatsapp/client";
 import { readJsonBody } from "./body";
 import { recipientAuditKey, resolveContactRecipient } from "../domain/meta-recipient";
@@ -202,15 +205,20 @@ export const attendantPortalRoutes = new Hono<{ Bindings: Env }>()
     const candidate = await sends.candidate(id.data, created.draft.id);
     if (!candidate?.phone_number_id)
       return c.json({ error: "não foi possível preparar a resposta" }, 409);
-    const credentials = await getCredentials(c.env);
+    const credentials = candidate.channel_id
+      ? await getCredentialsForChannelId(c.env, candidate.channel_id)
+      : await getCredentialsForPhoneNumber(c.env, candidate.phone_number_id);
+    if (credentials && credentials.phoneId !== candidate.phone_number_id)
+      return c.json(
+        { error: "canal da conversa diverge do número remetente" },
+        409,
+      );
     if (!credentials)
-      return c.json({ error: "WhatsApp não configurado para envio" }, 503);
-    if (candidate.phone_number_id !== credentials.phoneId)
       return c.json(
         {
-          error: "número remetente da conversa não corresponde à configuração",
+          error: "WhatsApp não configurado para o número remetente da conversa",
         },
-        409,
+        503,
       );
     try {
       assertPilotInboxRecipient(c.env, candidate.phone);

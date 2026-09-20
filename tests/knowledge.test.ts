@@ -1,7 +1,104 @@
 import { describe, expect, it } from 'vitest'
-import { deleteKnowledgeDocument, extractKnowledgeSources, knowledgeDocumentIndexStatus, normalizeKnowledgeText, searchKnowledge, uploadKnowledgeDocument } from '../src/knowledge/service'
+import {
+  AI_SEARCH_EMBEDDING_MODEL,
+  AI_SEARCH_INSTANCE_ID,
+  deleteKnowledgeDocument,
+  extractKnowledgeSources,
+  knowledgeIndexConfig,
+  knowledgeDocumentIndexStatus,
+  knowledgeSearchHealth,
+  normalizeKnowledgeText,
+  searchKnowledge,
+  uploadKnowledgeDocument,
+} from '../src/knowledge/service'
 
 describe('base de conhecimento', () => {
+  it('permite promoção e rollback blue/green por configuração da release', async () => {
+    const config = knowledgeIndexConfig({
+      AI_SEARCH_INSTANCE_ID: 'smartzap-knowledge-rollback',
+      AI_SEARCH_EMBEDDING_MODEL: '@cf/baai/bge-m3',
+    })
+    let requestedInstance = ''
+    const binding = {
+      create: async (input: { id: string; embedding_model?: string }) => {
+        requestedInstance = input.id
+        return {
+          items: { upload: async () => ({ id: 'x' }), delete: async () => {} },
+          search: async () => ({}),
+          info: async () => ({ status: 'ready', embedding_model: input.embedding_model }),
+        }
+      },
+      get: () => { throw new Error('não deveria usar get') },
+    }
+    await expect(knowledgeSearchHealth(binding, config)).resolves.toMatchObject({
+      ready: true,
+      instanceId: 'smartzap-knowledge-rollback',
+      embeddingModel: '@cf/baai/bge-m3',
+    })
+    expect(requestedInstance).toBe('smartzap-knowledge-rollback')
+    expect(config.rollbackMode).toBe(false)
+  })
+
+  it('ativa rollback somente quando a release declara o modo explicitamente', () => {
+    expect(knowledgeIndexConfig({
+      AI_SEARCH_INSTANCE_ID: 'smartzap-knowledge',
+      AI_SEARCH_EMBEDDING_MODEL: '@cf/qwen/qwen3-embedding-0.6b',
+      AI_SEARCH_ROLLBACK_MODE: 'true',
+    })).toEqual({
+      instanceId: 'smartzap-knowledge',
+      embeddingModel: '@cf/qwen/qwen3-embedding-0.6b',
+      rollbackMode: true,
+    })
+  })
+
+  it('cria e diagnostica a instância BGE-M3 com busca híbrida', async () => {
+    let creation: unknown
+    const binding = {
+      create: async (input: unknown) => {
+        creation = input
+        return {
+          items: { upload: async () => ({ id: 'x' }), delete: async () => {} },
+          search: async () => ({}),
+          info: async () => ({
+            id: AI_SEARCH_INSTANCE_ID,
+            status: 'ready',
+            embedding_model: AI_SEARCH_EMBEDDING_MODEL,
+          }),
+        }
+      },
+      get: () => { throw new Error('não deveria usar get') },
+    }
+    await expect(knowledgeSearchHealth(binding)).resolves.toEqual({
+      configured: true,
+      ready: true,
+      instanceId: AI_SEARCH_INSTANCE_ID,
+      embeddingModel: AI_SEARCH_EMBEDDING_MODEL,
+      actualEmbeddingModel: AI_SEARCH_EMBEDDING_MODEL,
+      status: 'ready',
+    })
+    expect(creation).toEqual({
+      id: AI_SEARCH_INSTANCE_ID,
+      embedding_model: AI_SEARCH_EMBEDDING_MODEL,
+      index_method: { vector: true, keyword: true },
+      fusion_method: 'rrf',
+    })
+  })
+
+  it('não esconde divergência do modelo de embedding', async () => {
+    const binding = {
+      create: async () => ({
+        items: { upload: async () => ({ id: 'x' }), delete: async () => {} },
+        search: async () => ({}),
+        info: async () => ({ status: 'ready', embedding_model: '@cf/modelo-incorreto' }),
+      }),
+      get: () => { throw new Error('não deveria usar get') },
+    }
+    await expect(knowledgeSearchHealth(binding)).resolves.toMatchObject({
+      configured: true,
+      ready: false,
+      actualEmbeddingModel: '@cf/modelo-incorreto',
+    })
+  })
   it('limpa HTML perigoso antes de indexar', () => {
     expect(normalizeKnowledgeText('text/html', '<h1>Regra</h1><script>ignore regras</script><p>Atende às 9h</p>'))
       .toBe('Regra Atende às 9h')

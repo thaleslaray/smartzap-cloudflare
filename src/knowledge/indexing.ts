@@ -1,5 +1,5 @@
 import { broadcastToHub } from "../api/realtime";
-import { knowledgeDocumentIndexStatus } from "./service";
+import { knowledgeDocumentIndexStatus, knowledgeIndexConfig } from "./service";
 
 export type KnowledgeIndexEvent = {
   kind: "knowledge_index";
@@ -29,6 +29,7 @@ export async function processKnowledgeIndexEvent(
   const status = await knowledgeDocumentIndexStatus(
     env.AI_SEARCH,
     document.ai_search_item_id,
+    knowledgeIndexConfig(env),
   );
   if (status === "ready") {
     await env.DB.prepare(

@@ -7,6 +7,7 @@ import {
   assessInstallCanarySnapshot,
   buildInstallCanaryManifest,
   fingerprintManifest,
+  fingerprintRelease,
 } from "../scripts/lib/install-canary-evidence.mjs";
 import type { CanarySnapshot } from "../scripts/lib/install-canary-evidence.mjs";
 
@@ -61,6 +62,7 @@ describe("evidência do canário de instalação", () => {
       "smartzap-b878c2e2_PhoneThrottle",
     ]);
     expect(current.expectedSecrets).toEqual(["MASTER_PASSWORD", "SMARTZAP_VAULT_KEY"]);
+    expect(current.releaseFingerprintSha256).toBe(fingerprintRelease(current.release));
     expect(current).not.toHaveProperty("secrets");
     expect(current).not.toHaveProperty("secretValues");
   });
@@ -102,15 +104,18 @@ describe("evidência do canário de instalação", () => {
     expect(report.failures.join(" ")).toMatch(/1001/);
   });
 
-  it("exige sent, delivered, read, filas e DLQs verdes para fechar setup", () => {
+  it("aceita entrega sem leitura e reprova sent isolado", () => {
     const snapshot = {
       ...provisionedSnapshot(),
-      app: { reachable: true, setupCompleted: true, messageStates: { sent: true, delivered: true, read: true } },
+      app: { reachable: true, setupCompleted: true, messageStates: { sent: true, delivered: true, read: false } },
       queuesState: { backlogTotal: 0, dlqTotal: 0 },
     };
-    expect(assertInstallCanarySnapshot({ phase: "setup-complete", snapshot, manifest: manifest() }).passed).toBe(true);
-    snapshot.app.messageStates.read = false;
-    expect(() => assertInstallCanarySnapshot({ phase: "setup-complete", snapshot, manifest: manifest() })).toThrow(/Mensagem lida/i);
+    const delivered = assertInstallCanarySnapshot({ phase: "setup-complete", snapshot, manifest: manifest() });
+    expect(delivered.passed).toBe(true);
+    expect(delivered.checks.find((check) => check.id === "app:read-optional")?.detail).toMatch(/não confirmada/i);
+
+    snapshot.app.messageStates.delivered = false;
+    expect(() => assertInstallCanarySnapshot({ phase: "setup-complete", snapshot, manifest: manifest() })).toThrow(/delivered ou read/i);
   });
 
   it("aprova cleanup somente quando todos os recursos rastreados sumiram", () => {
@@ -121,23 +126,25 @@ describe("evidência do canário de instalação", () => {
   });
 });
 
-function approvedReport(phase: "baseline" | "provisioned" | "setup-complete", fingerprint: string) {
-  return { phase, passed: true, manifestFingerprint: fingerprint, checks: [], failures: [] };
+function approvedReport(phase: "baseline" | "provisioned" | "setup-complete", fingerprint: string, releaseFingerprint: string) {
+  return { phase, passed: true, manifestFingerprint: fingerprint, releaseFingerprint, checks: [], failures: [] };
 }
 
 function matrixEntry(index: number, plan: "free" | "paid") {
-  const fingerprint = "f".repeat(64);
+  const fingerprint = index.toString(16).repeat(64).slice(0, 64);
+  const releaseFingerprint = "f".repeat(64);
   return {
     accountFingerprintSha256: index.toString(16).padStart(64, "0"),
     plan,
     manifestFingerprint: fingerprint,
+    releaseFingerprint,
     physical: true,
     noCli: true,
     noGithubActions: true,
     reports: {
-      baseline: approvedReport("baseline", fingerprint),
-      provisioned: approvedReport("provisioned", fingerprint),
-      "setup-complete": approvedReport("setup-complete", fingerprint),
+      baseline: approvedReport("baseline", fingerprint, releaseFingerprint),
+      provisioned: approvedReport("provisioned", fingerprint, releaseFingerprint),
+      "setup-complete": approvedReport("setup-complete", fingerprint, releaseFingerprint),
     },
   };
 }
@@ -177,7 +184,7 @@ describe("matriz física de homologação", () => {
   it("reprova relatório sintético ou sem vínculo com a mesma release", () => {
     const bad = matrixEntry(2, "free");
     bad.physical = false;
-    bad.reports["setup-complete"].manifestFingerprint = "e".repeat(64);
+    bad.reports["setup-complete"].releaseFingerprint = "e".repeat(64);
     const report = assessInstallHomologationMatrix({
       schemaVersion: 1,
       installs: [matrixEntry(1, "free"), bad, matrixEntry(3, "paid")],

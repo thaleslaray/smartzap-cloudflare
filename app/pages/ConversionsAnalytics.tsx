@@ -1,4 +1,5 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import {
   AlertTriangle,
@@ -26,10 +27,20 @@ import {
   useConversionDiagnostics,
   useConversionReconciliation,
   useConversionSummary,
+  useSetConversionAdAccount,
   useSyncConversionReconciliation,
 } from "../hooks/useConversions";
+import { api } from "../lib/api";
 
 const periods = [7, 30, 90] as const;
+type AnalyticsChannel = {
+  id: string;
+  wabaId: string;
+  phoneNumberId: string;
+  displayName: string | null;
+  displayPhoneNumber: string | null;
+  isDefault: boolean;
+};
 
 function money(valueMinor: number | null | undefined, currency = "BRL") {
   if (valueMinor === null || valueMinor === undefined) return "—";
@@ -52,10 +63,28 @@ function dateTime(value: string | null | undefined) {
 export default function ConversionsAnalytics() {
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [tab, setTab] = useState<"overview" | "funnel" | "events" | "diagnostics">("overview");
-  const summary = useConversionSummary(days);
-  const reconciliation = useConversionReconciliation(days);
-  const sync = useSyncConversionReconciliation();
-  const diagnostics = useConversionDiagnostics();
+  const [channelId, setChannelId] = useState("");
+  const [adAccountId, setAdAccountId] = useState("");
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: AnalyticsChannel[] }>("/api/whatsapp-channels"),
+  });
+  useEffect(() => {
+    if (channelId || !channels.data?.channels.length) return;
+    setChannelId(
+      channels.data.channels.find((channel) => channel.isDefault)?.id ??
+      channels.data.channels[0].id,
+    );
+  }, [channelId, channels.data]);
+  const selectedChannel = channels.data?.channels.find((channel) => channel.id === channelId);
+  const summary = useConversionSummary(days, channelId || undefined);
+  const reconciliation = useConversionReconciliation(days, channelId || undefined);
+  const sync = useSyncConversionReconciliation(channelId || undefined);
+  const setAdAccount = useSetConversionAdAccount(channelId || undefined);
+  const diagnostics = useConversionDiagnostics(channelId || undefined);
+  useEffect(() => {
+    setAdAccountId(reconciliation.data?.configuration.adAccountId ?? "");
+  }, [channelId, reconciliation.data?.configuration.adAccountId]);
 
   if (summary.isLoading) return <PageLoading label="Carregando conversões…" />;
   if (summary.error)
@@ -91,6 +120,20 @@ export default function ConversionsAnalytics() {
 
   const headerAction = (
     <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+      {(channels.data?.channels.length ?? 0) > 1 && (
+        <select
+          aria-label="Número para métricas de conversão"
+          value={channelId}
+          onChange={(event) => setChannelId(event.target.value)}
+          className="h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-sm text-zinc-200"
+        >
+          {channels.data?.channels.map((channel) => (
+            <option key={channel.id} value={channel.id}>
+              {channel.displayName || channel.displayPhoneNumber || channel.phoneNumberId}
+            </option>
+          ))}
+        </select>
+      )}
       <button
         type="button"
         className={btnPrimary}
@@ -122,7 +165,7 @@ export default function ConversionsAnalytics() {
     <div className="w-full space-y-5 pb-20">
       <PageHeader
         title="Conversões de anúncios"
-        subtitle="Do investimento na Meta ao resultado comercial no WhatsApp"
+        subtitle={`Do investimento na Meta ao resultado comercial no WhatsApp${selectedChannel ? ` · WABA ${selectedChannel.wabaId}` : ""}`}
         action={headerAction}
       />
 
@@ -346,6 +389,31 @@ export default function ConversionsAnalytics() {
               <KeyValue label="Graph API" value={media?.configuration.graphVersion ?? diagnostics.data?.graphVersion ?? "não confirmada"} />
               <KeyValue label="Qualidade do Dataset" value="Não aplicável ao WhatsApp" />
             </div>
+            <form
+              className="mt-5 space-y-2 border-t border-zinc-800 pt-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setAdAccount.mutate(adAccountId);
+              }}
+            >
+              <label htmlFor="conversion-ad-account" className="block text-xs font-medium text-zinc-400">
+                Conta de anúncios desta WABA
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="conversion-ad-account"
+                  value={adAccountId}
+                  onChange={(event) => setAdAccountId(event.target.value)}
+                  placeholder="Ex.: 123456789012345"
+                  inputMode="numeric"
+                  className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm"
+                />
+                <button type="submit" className={btnSecondary} disabled={setAdAccount.isPending}>
+                  {setAdAccount.isPending ? "Salvando…" : "Salvar"}
+                </button>
+              </div>
+              {setAdAccount.error && <p className="text-xs text-red-400">{setAdAccount.error.message}</p>}
+            </form>
             <p className="mt-4 rounded-xl border border-zinc-800 bg-zinc-950/30 p-3 text-xs leading-relaxed text-zinc-500">
               {media?.datasetQuality.detail ?? "A métrica pública de qualidade do Dataset é voltada à Web e não será apresentada como EMQ do WhatsApp."}
             </p>

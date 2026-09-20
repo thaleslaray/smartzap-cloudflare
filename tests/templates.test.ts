@@ -9,6 +9,7 @@ import { contactsDb } from '../src/db/contacts'
 
 const AUTH = { 'x-api-key': 'dev-api-key', 'content-type': 'application/json' }
 afterEach(() => vi.unstubAllGlobals())
+const activeAccountId = async () => (await getCredentials(env))?.accountId ?? ''
 
 describe('credentials', () => {
   it('persiste a configuração da Central de IA sem aceitar campos desconhecidos', async () => {
@@ -102,10 +103,11 @@ describe('templates sync', () => {
   })
   it('falha fechada quando componentes persistidos estão corrompidos', async () => {
     const name = `corrompido_${crypto.randomUUID()}`
+    const accountId = await activeAccountId()
     await env.DB.prepare(
-      `INSERT INTO templates (name, language, category, status, components)
-       VALUES (?1, 'pt_BR', 'MARKETING', 'APPROVED', '{json-invalido')`
-    ).bind(name).run()
+      `INSERT INTO templates (account_id,name,language,category,status,components)
+       VALUES (?1,?2,'pt_BR','MARKETING','APPROVED','{json-invalido')`
+    ).bind(accountId, name).run()
     const template = await templatesDb(env.DB).get(name, 'pt_BR')
     expect(template?.components).toBeNull()
     expect(templateRequiresParameters(template?.components)).toBe(true)
@@ -119,15 +121,16 @@ describe('templates sync', () => {
     const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
     const simpleName = `simple_contract_${suffix}`
     const advancedName = `video_contract_${suffix}`
+    const accountId = await activeAccountId()
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO templates (name, language, category, status, components)
-         VALUES (?1, 'pt_BR', 'MARKETING', 'APPROVED', ?2)`,
-      ).bind(simpleName, JSON.stringify([{ type: 'BODY', text: 'Mensagem simples' }])),
+        `INSERT INTO templates (account_id,name,language,category,status,components)
+         VALUES (?1,?2,'pt_BR','MARKETING','APPROVED',?3)`,
+      ).bind(accountId, simpleName, JSON.stringify([{ type: 'BODY', text: 'Mensagem simples' }])),
       env.DB.prepare(
-        `INSERT INTO templates (name, language, category, status, components)
-         VALUES (?1, 'pt_BR', 'MARKETING', 'APPROVED', ?2)`,
-      ).bind(advancedName, JSON.stringify([
+        `INSERT INTO templates (account_id,name,language,category,status,components)
+         VALUES (?1,?2,'pt_BR','MARKETING','APPROVED',?3)`,
+      ).bind(accountId, advancedName, JSON.stringify([
         { type: 'HEADER', format: 'VIDEO', example: { header_handle: ['meta-video'] } },
         { type: 'BODY', text: 'Mensagem com vídeo' },
       ])),
@@ -159,6 +162,94 @@ describe('templates sync', () => {
     expect(variants.map((variant) => variant.language)).toEqual(['en_US', 'pt_BR'])
     expect((await templatesDb(env.DB).get(name, 'pt_BR'))?.category).toBe('UTILITY')
     expect((await templatesDb(env.DB).get(name, 'en_US'))?.category).toBe('MARKETING')
+  })
+  it('isola templates de mesmo nome e idioma entre WABAs', async () => {
+    const name = `isolado_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`
+    const store = templatesDb(env.DB)
+    await store.replaceFromMeta([{
+      id: crypto.randomUUID(), name, language: 'pt_BR', category: 'UTILITY',
+      status: 'APPROVED', components: [{ type: 'BODY', text: 'Conta A' }],
+    }], 'account_a')
+    await store.replaceFromMeta([{
+      id: crypto.randomUUID(), name, language: 'pt_BR', category: 'MARKETING',
+      status: 'APPROVED', components: [{ type: 'BODY', text: 'Conta B' }],
+    }], 'account_b')
+
+    expect((await store.get(name, 'pt_BR', 'account_a'))?.category).toBe('UTILITY')
+    expect((await store.get(name, 'pt_BR', 'account_b'))?.category).toBe('MARKETING')
+
+    await store.replaceFromMeta([], 'account_a')
+    expect(await store.get(name, 'pt_BR', 'account_a')).toBeNull()
+    expect((await store.get(name, 'pt_BR', 'account_b'))?.category).toBe('MARKETING')
+  })
+  it('lista pela API somente os templates do canal selecionado', async () => {
+    const suffix = Date.now().toString().slice(-8)
+    const accountA = `template_api_a_${suffix}`
+    const accountB = `template_api_b_${suffix}`
+    const channelA = `template_channel_a_${suffix}`
+    const channelB = `template_channel_b_${suffix}`
+    const name = `template_compartilhado_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')").bind(accountA, `91${suffix}`),
+      env.DB.prepare("INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')").bind(accountB, `92${suffix}`),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')").bind(channelA, accountA, `81${suffix}`),
+      env.DB.prepare("INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')").bind(channelB, accountB, `82${suffix}`),
+    ])
+    try {
+      await templatesDb(env.DB).replaceFromMeta([{ name, language: 'pt_BR', category: 'UTILITY', status: 'APPROVED', components: [] }], accountA)
+      await templatesDb(env.DB).replaceFromMeta([{ name, language: 'pt_BR', category: 'MARKETING', status: 'APPROVED', components: [] }], accountB)
+      const response = await SELF.fetch(`https://x.com/api/templates?channelId=${channelB}`, { headers: AUTH })
+      expect(response.status).toBe(200)
+      const body = await response.json() as { items: Array<{ name: string; category: string; account_id: string }> }
+      expect(body.items.filter((item) => item.name === name)).toEqual([
+        expect.objectContaining({ account_id: accountB, category: 'MARKETING' }),
+      ])
+      const draftInput = {
+        name: `${name}_draft`, language: 'pt_BR', category: 'UTILITY',
+        components: [{ type: 'BODY', text: 'Mensagem da conta B' }],
+      }
+      const ambiguousDraft = await SELF.fetch('https://x.com/api/templates/drafts', {
+        method: 'POST', headers: AUTH, body: JSON.stringify(draftInput),
+      })
+      expect(ambiguousDraft.status).toBe(409)
+      expect(await ambiguousDraft.json()).toEqual({
+        error: 'selecione o canal do WhatsApp para continuar',
+        code: 'CHANNEL_REQUIRED',
+      })
+      const created = await SELF.fetch(`https://x.com/api/templates/drafts?channelId=${channelB}`, {
+        method: 'POST', headers: AUTH, body: JSON.stringify(draftInput),
+      })
+      expect(created.status).toBe(201)
+      const draft = await created.json() as { id: string; channel_id: string }
+      expect(draft.channel_id).toBe(channelB)
+      const accountAList = await SELF.fetch(`https://x.com/api/templates?channelId=${channelA}`, { headers: AUTH })
+      expect((await accountAList.json() as { items: Array<{ name: string }> }).items.map((item) => item.name))
+        .not.toContain(draftInput.name)
+      const wrongChannel = await SELF.fetch(
+        `https://x.com/api/templates/drafts/${draft.id}/submit?channelId=${channelA}`,
+        { method: 'POST', headers: AUTH },
+      )
+      expect(wrongChannel.status).toBe(409)
+      expect(await wrongChannel.json()).toEqual({ error: 'rascunho pertence a outro canal' })
+      const fetchMock = vi.fn(async (url: string | URL) => {
+        expect(String(url)).toContain(`/92${suffix}/message_templates`)
+        return new Response(JSON.stringify({ id: `meta_${suffix}`, status: 'PENDING' }), { status: 200 })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const submitted = await SELF.fetch(
+        `https://x.com/api/templates/drafts/${draft.id}/submit?channelId=${channelB}`,
+        { method: 'POST', headers: AUTH },
+      )
+      expect(submitted.status).toBe(200)
+      expect(fetchMock).toHaveBeenCalledOnce()
+      expect((await templatesDb(env.DB).get(`${name}_draft`, 'pt_BR', accountB))?.status).toBe('PENDING')
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM templates WHERE account_id IN (?1,?2)').bind(accountA, accountB),
+        env.DB.prepare('DELETE FROM whatsapp_channels WHERE id IN (?1,?2)').bind(channelA, channelB),
+        env.DB.prepare('DELETE FROM whatsapp_accounts WHERE id IN (?1,?2)').bind(accountA, accountB),
+      ])
+    }
   })
 })
 
@@ -202,7 +293,7 @@ describe('rascunhos de template', () => {
 
   it('clona template sincronizado como rascunho editável', async () => {
     const name = `origem_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`
-    await env.DB.prepare("INSERT INTO templates (name,language,category,status,components) VALUES (?1,'pt_BR','MARKETING','APPROVED',?2)").bind(name, JSON.stringify([{ type: 'BODY', text: 'Promoção' }])).run()
+    await env.DB.prepare("INSERT INTO templates (account_id,name,language,category,status,components) VALUES (?1,?2,'pt_BR','MARKETING','APPROVED',?3)").bind(await activeAccountId(), name, JSON.stringify([{ type: 'BODY', text: 'Promoção' }])).run()
     const response = await SELF.fetch(`https://x.com/api/templates/${name}/clone`, { method: 'POST', headers: AUTH })
     expect(response.status).toBe(201)
     expect(await response.json()).toMatchObject({ name: `${name}_copia`, status: 'DRAFT' })
@@ -211,13 +302,15 @@ describe('rascunhos de template', () => {
   it('resolve colisões com templates Meta e rascunhos ao clonar', async () => {
     const name = `origem_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`
     const components = [{ type: 'BODY', text: 'Lembrete {{1}}' }]
+    const accountId = await activeAccountId()
     await env.DB.batch([
-      env.DB.prepare("INSERT INTO templates (name,language,category,status,components) VALUES (?1,'pt_BR','UTILITY','APPROVED',?2)")
-        .bind(name, JSON.stringify(components)),
-      env.DB.prepare("INSERT INTO templates (name,language,category,status,components) VALUES (?1,'pt_BR','UTILITY','APPROVED',?2)")
-        .bind(`${name}_copia`, JSON.stringify(components)),
+      env.DB.prepare("INSERT INTO templates (account_id,name,language,category,status,components) VALUES (?1,?2,'pt_BR','UTILITY','APPROVED',?3)")
+        .bind(accountId, name, JSON.stringify(components)),
+      env.DB.prepare("INSERT INTO templates (account_id,name,language,category,status,components) VALUES (?1,?2,'pt_BR','UTILITY','APPROVED',?3)")
+        .bind(accountId, `${name}_copia`, JSON.stringify(components)),
     ])
     await templateDraftsDb(env.DB).create({
+      channelId: (await getCredentials(env))?.channelId,
       name: `${name}_copia_2`, language: 'pt_BR', category: 'UTILITY', components,
     })
     const response = await SELF.fetch(`https://x.com/api/templates/${name}/clone`, {
@@ -312,9 +405,9 @@ describe('rascunhos de template', () => {
     expect(fetchMock).not.toHaveBeenCalled()
 
     await env.DB.prepare(
-      `INSERT INTO templates (name,language,category,status,components)
-       VALUES (?1,'pt_BR','AUTHENTICATION','APPROVED',?2)`,
-    ).bind(name, JSON.stringify(input.components)).run()
+      `INSERT INTO templates (account_id,name,language,category,status,components)
+       VALUES (?1,?2,'pt_BR','AUTHENTICATION','APPROVED',?3)`,
+    ).bind(await activeAccountId(), name, JSON.stringify(input.components)).run()
     const clone = await SELF.fetch(`https://x.com/api/templates/${name}/clone`, {
       method: 'POST', headers: AUTH,
     })
@@ -326,9 +419,10 @@ describe('rascunhos de template', () => {
 
 describe('settings API', () => {
   it('sincroniza templates automaticamente ao salvar Phone ID e WABA', async () => {
+    await env.DB.prepare('DELETE FROM whatsapp_channels').run()
     await templatesDb(env.DB).replaceFromMeta([
       { name: 'template_antigo_config', language: 'pt_BR', category: 'UTILITY', status: 'APPROVED', components: [] },
-    ])
+    ], 'waba_22222')
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
       if (String(url).includes('message_templates')) {
         return new Response(JSON.stringify({ data: [
@@ -352,6 +446,7 @@ describe('settings API', () => {
   })
 
   it('preserva a cópia local se a sincronização automática falhar', async () => {
+    await env.DB.prepare('DELETE FROM whatsapp_channels').run()
     await templatesDb(env.DB).replaceFromMeta([
       { name: 'template_preservado', language: 'pt_BR', category: 'UTILITY', status: 'APPROVED', components: [] },
     ])
@@ -430,7 +525,19 @@ describe('settings API', () => {
       tokenRequiredScopesPresent: null,
       appWebhookMissingFields: null,
     })
-    expect(body.knowledge).toEqual({ total: 0, ready: 0, indexing: 0, failed: 0, searchConfigured: false })
+    expect(body.knowledge).toEqual({
+      total: 0,
+      ready: 0,
+      indexing: 0,
+      failed: 0,
+      searchConfigured: false,
+      searchReady: false,
+      instanceId: 'smartzap-knowledge-v2',
+      embeddingModel: '@cf/baai/bge-m3',
+      actualEmbeddingModel: null,
+      status: null,
+      lastUpdatedAt: null,
+    })
     expect(body.agents).toEqual(expect.objectContaining({ total: 1, active: 1, globalEnabled: true }))
   })
   it('health trata limite temporário da Meta como desconhecido e mantém o piloto bloqueado', async () => {
@@ -466,6 +573,66 @@ describe('settings API', () => {
       appWebhookRequiredFieldsPresent: null,
       appWebhookMissingFields: null,
     })
+  })
+
+  it('health continua íntegra quando a migração deixa a seleção de IA aguardando homologação', async () => {
+    const modelKey = 'openai:openai/gpt-5.6-sol'
+    const original = await env.DB.prepare(
+      `SELECT status, contract_fingerprint, corpus_fingerprint, prompt_fingerprint
+       FROM ai_model_catalog WHERE model_key=?1`,
+    ).bind(modelKey).first<{
+      status: string
+      contract_fingerprint: string | null
+      corpus_fingerprint: string | null
+      prompt_fingerprint: string | null
+    }>()
+    expect(original).toBeTruthy()
+    try {
+      await env.DB.prepare(
+        `UPDATE ai_model_catalog
+         SET status='candidate', contract_fingerprint=NULL,
+             corpus_fingerprint=NULL, prompt_fingerprint=NULL
+         WHERE model_key=?1`,
+      ).bind(modelKey).run()
+
+      const res = await SELF.fetch('https://x.com/api/settings/health', { headers: AUTH })
+      expect(res.status).toBe(200)
+      const body = await res.json() as {
+        ai: {
+          enabled: boolean
+          configured: boolean
+          ready: boolean
+          model: string | null
+          status: string
+          reason: string | null
+        }
+        knowledge: { searchConfigured: boolean }
+      }
+      expect(body.ai).toEqual({
+        enabled: false,
+        configured: false,
+        ready: false,
+        model: null,
+        status: 'disabled',
+        reason: 'primary_unavailable',
+      })
+      expect(body.knowledge).toEqual(expect.objectContaining({
+        searchConfigured: false,
+      }))
+    } finally {
+      await env.DB.prepare(
+        `UPDATE ai_model_catalog
+         SET status=?2, contract_fingerprint=?3,
+             corpus_fingerprint=?4, prompt_fingerprint=?5
+         WHERE model_key=?1`,
+      ).bind(
+        modelKey,
+        original!.status,
+        original!.contract_fingerprint,
+        original!.corpus_fingerprint,
+        original!.prompt_fingerprint,
+      ).run()
+    }
   })
 })
 

@@ -28,7 +28,7 @@ export default function Onboarding() {
     retry: false,
   });
   const data = health.data;
-  const isOnboardingSurface = pathname === "/" || pathname.startsWith("/settings");
+  const isOnboardingSurface = pathname === "/dashboard" || pathname.startsWith("/settings");
   if (dismissed || !isOnboardingSurface || !data || (data.metaConfigured && data.metaLive && data.templatesConfigured && data.webhookConfigured)) return null;
 
   const steps = [

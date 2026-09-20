@@ -46,3 +46,12 @@ export function assertSchemaTransition({ currentSchema, targetSchema, manifest }
   if (pending[0]?.fromSchema !== currentSchema) throw new Error(`Não existe caminho de migration para o schema ${currentSchema}`);
   return pending;
 }
+
+export function migrationFilesForDeployment({ currentSchema, freshDatabase, manifest }) {
+  if (!Number.isInteger(currentSchema) || currentSchema < 0) throw new Error("Schema atual inválido");
+  if (freshDatabase) {
+    if (currentSchema !== 0) throw new Error("Banco novo não pode declarar schema anterior");
+    return [manifest.migrations[0]];
+  }
+  return assertSchemaTransition({ currentSchema, targetSchema: manifest.schemaVersion, manifest });
+}

@@ -3,6 +3,7 @@ export type WebhookEventRecord = {
   event_key: string
   waba_id: string
   phone_number_id: string | null
+  channel_id?: string | null
   message_id: string | null
   status: string
   raw: string
@@ -13,6 +14,7 @@ export type WebhookEventRecord = {
   pricing_type?: string | null
   pricing_category?: string | null
   pricing_billable?: boolean | null
+  provider_timestamp?: number | null
 }
 
 export type PendingStatusEvent = {
@@ -93,15 +95,16 @@ export function statusEventsDb(db: D1Database) {
         await db.batch(events.slice(offset, offset + 50).map((e) =>
           db.prepare(
             `INSERT OR IGNORE INTO status_events
-               (message_id, status, raw, event_kind, event_key, waba_id, phone_number_id,
+               (message_id, status, raw, event_kind, event_key, waba_id, phone_number_id, channel_id,
                error_code, error_detail, fbtrace_id, pricing_model, pricing_type,
-               pricing_category, pricing_billable)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`
+               pricing_category, pricing_billable, provider_timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`
           ).bind(e.message_id, e.status, e.raw, e.event_kind, e.event_key,
-            e.waba_id, e.phone_number_id, e.error_code ?? null,
+            e.waba_id, e.phone_number_id, e.channel_id ?? null, e.error_code ?? null,
             e.error_detail ?? null, e.fbtrace_id ?? null,
             e.pricing_model ?? null, e.pricing_type ?? null,
-            e.pricing_category ?? null, e.pricing_billable ?? null)))
+            e.pricing_category ?? null, e.pricing_billable ?? null,
+            e.provider_timestamp ?? null)))
       }
     },
     async markApplied(
@@ -140,6 +143,23 @@ export function statusEventsDb(db: D1Database) {
            ORDER BY received_at, id LIMIT ?1`,
         ).bind(Math.max(1, Math.min(500, limit))).all<PendingStatusEvent>()
       ).results;
+    },
+    async deliveredServiceCount(input: {
+      channelId: string
+      startTimestamp: number
+      endTimestamp: number
+    }): Promise<number> {
+      const row = await db.prepare(
+        `SELECT COUNT(DISTINCT message_id) AS total
+         FROM status_events
+         WHERE channel_id=?1 AND event_kind='message_status'
+           AND status IN ('delivered','read') AND message_id IS NOT NULL
+           AND UPPER(COALESCE(pricing_category,''))='SERVICE'
+           AND UPPER(COALESCE(pricing_type,''))<>'FREE_ENTRY_POINT'
+           AND provider_timestamp>=?2 AND provider_timestamp<?3`,
+      ).bind(input.channelId, input.startTimestamp, input.endTimestamp)
+        .first<{ total: number }>()
+      return Number(row?.total ?? 0)
     },
   }
 }

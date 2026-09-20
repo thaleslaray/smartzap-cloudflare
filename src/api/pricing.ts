@@ -1,12 +1,21 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { readJsonBody } from "./body";
-import { parseMetaRateCardCsv, parseMetaVolumeTierCsv, sha256Hex } from "../domain/pricing";
+import {
+  billingMonthBounds,
+  OCTOBER_2026_PRICING_EFFECTIVE_FROM,
+  parseMetaRateCardCsv,
+  parseMetaVolumeTierCsv,
+  PRICING_SOURCE,
+  sha256Hex,
+} from "../domain/pricing";
 import { pricingDb } from "../db/pricing";
-import { getCredentials } from "../whatsapp/credentials";
+import { getCredentialsForChannelId } from "../whatsapp/credentials";
 import { fetchPricingAnalytics } from "../whatsapp/pricing-analytics";
 import { settingsDb } from "../db/settings";
 import { resolveUsdBrlRate } from "../domain/exchange-rate";
+import { whatsappChannelsDb } from "../db/whatsapp-channels";
+import { getEmbeddedSignupWaba } from "../whatsapp/embedded-signup";
 
 const ImportSchema = z.object({
   source: z.string().url().max(2_048).refine((value) => value.startsWith("https://")),
@@ -58,9 +67,8 @@ function effectiveDateFromOfficialPage(page: string): string | null {
     const month = months[match[2].toLowerCase()];
     if (month !== undefined) candidates.push(new Date(Date.UTC(Number(match[3]), month, Number(match[1]))));
   }
-  const today = new Date();
-  const active = candidates.filter((date) => date <= today).sort((a, b) => b.getTime() - a.getTime())[0];
-  return active?.toISOString().slice(0, 10) ?? null;
+  const newestPublished = candidates.sort((a, b) => b.getTime() - a.getTime())[0];
+  return newestPublished?.toISOString().slice(0, 10) ?? null;
 }
 
 function pricingCalculatorConfig(page: string): { restUrl: string; restNonce: string; wpNonce: string } | null {
@@ -78,7 +86,7 @@ function pricingCalculatorConfig(page: string): { restUrl: string; restNonce: st
   return { restUrl: decodedUrl, restNonce, wpNonce };
 }
 
-async function officialBrlRateCardCsv(): Promise<string | null> {
+async function officialBrlRateCardCsv(requireService: boolean): Promise<string | null> {
   let page: Response;
   try {
     page = await fetch(OFFICIAL_CALCULATOR_PAGE, {
@@ -95,7 +103,8 @@ async function officialBrlRateCardCsv(): Promise<string | null> {
   if (!config) return null;
 
   const quotes: Record<string, string> = {};
-  for (const category of RATE_CATEGORIES) {
+  const categories = requireService ? [...RATE_CATEGORIES, "Service" as const] : RATE_CATEGORIES;
+  for (const category of categories) {
     const url = new URL(config.restUrl);
     url.searchParams.set("market", "BR");
     url.searchParams.set("currency", "BRL");
@@ -116,10 +125,11 @@ async function officialBrlRateCardCsv(): Promise<string | null> {
   return [
     "Meta rate card,,,,,",
     'Market,Currency,Marketing,Utility,Authentication,"Authentication-\\nInternational",Service',
-    `Brazil,BRL,${quotes.Marketing},${quotes.Utility},${quotes.Authentication},n/a,n/a`,
+    `Brazil,BRL,${quotes.Marketing},${quotes.Utility},${quotes.Authentication},n/a,${quotes.Service ?? "n/a"}`,
   ].join("\n");
 }
 const AnalyticsSyncSchema = z.object({
+  channelId: z.string().trim().min(1).max(128),
   start: z.number().int().positive(),
   end: z.number().int().positive(),
   granularity: z.enum(["DAILY", "HALF_HOUR", "MONTHLY"]).default("DAILY"),
@@ -134,29 +144,85 @@ export const pricingRoutes = new Hono<{ Bindings: Env }>()
     return c.json({ available: true, ...result });
   })
   .get("/analytics", async (c) => {
+    const channelId = c.req.query("channelId")?.trim();
     const items = (
       await c.env.DB.prepare(
         `SELECT period_start,period_end,granularity,country,pricing_category,
-                pricing_type,tier,phone_number_id,volume,cost,currency,fetched_at
-         FROM pricing_analytics_points ORDER BY period_start DESC,id DESC LIMIT 500`,
-      ).all()
+                pricing_type,tier,phone_number_id,volume,cost,currency,fetched_at,channel_id
+         FROM pricing_analytics_points
+         WHERE (?1 IS NULL OR channel_id=?1)
+         ORDER BY period_start DESC,id DESC LIMIT 500`,
+      ).bind(channelId || null).all()
     ).results;
     return c.json({ items, approximate: true, source: "meta_pricing_analytics" });
+  })
+  .get("/channels/status", async (c) => {
+    const channels = await whatsappChannelsDb(c.env.DB).list();
+    const now = new Date();
+    const items = await Promise.all(channels.map(async (channel) => {
+      if (!channel.billingTimezone) return {
+        channelId: channel.id,
+        available: false,
+        billingTimezone: null,
+        reason: "Confirme o fuso de cobranca da WABA para consultar o periodo mensal correto.",
+      };
+      try {
+        const bounds = billingMonthBounds(now, channel.billingTimezone);
+        return {
+          channelId: channel.id,
+          available: true,
+          billingTimezone: channel.billingTimezone,
+          month: bounds.month,
+          servicePricingModel: "per_message",
+          effectiveFrom: OCTOBER_2026_PRICING_EFFECTIVE_FROM,
+          effective: now.toISOString().slice(0, 10) >= OCTOBER_2026_PRICING_EFFECTIVE_FROM,
+          source: PRICING_SOURCE,
+          authoritative: true,
+          note: "Cada mensagem Service entregue e cobrada a partir da vigencia; a Meta confirma o valor efetivo no webhook e no Pricing Analytics.",
+        };
+      } catch {
+        return {
+          channelId: channel.id,
+          available: false,
+          billingTimezone: channel.billingTimezone,
+          reason: "O fuso de cobranca salvo nao e valido.",
+        };
+      }
+    }));
+    return c.json({ items });
   })
   .post("/analytics/sync", async (c) => {
     const raw = await readJsonBody(c, 16_000);
     if (!raw.ok) return c.json({ error: raw.error }, raw.status);
     const body = AnalyticsSyncSchema.safeParse(raw.value);
     if (!body.success) return c.json({ error: "intervalo de analytics inválido" }, 400);
-    const credentials = await getCredentials(c.env);
+    const credentials = await getCredentialsForChannelId(c.env, body.data.channelId);
     if (!credentials?.wabaId)
-      return c.json({ error: "Credenciais da Meta não configuradas" }, 400);
+      return c.json({ error: "Canal inexistente ou sem credenciais da Meta" }, 400);
+    const { channelId: _channelId, ...analyticsInput } = body.data;
     try {
+      const channel = await whatsappChannelsDb(c.env.DB).getById(body.data.channelId);
+      if (channel && !channel.businessPortfolioId) {
+        try {
+          const owner = await getEmbeddedSignupWaba({
+            wabaId: credentials.wabaId,
+            token: credentials.token,
+            graphVersion: credentials.graphVersion,
+          });
+          await whatsappChannelsDb(c.env.DB).recordBusinessPortfolio(
+            credentials.wabaId,
+            owner.businessPortfolioId,
+          );
+        } catch {
+          // Analytics ainda pode ser sincronizado; sem esta prova, a estimativa
+          // permanece deliberadamente em baixa confiança.
+        }
+      }
       const result = await fetchPricingAnalytics({
         token: credentials.token,
         version: credentials.graphVersion,
         wabaId: credentials.wabaId,
-        ...body.data,
+        ...analyticsInput,
       });
       const changed = await pricingDb(c.env.DB).saveAnalyticsPoints({
         wabaId: credentials.wabaId,
@@ -171,7 +237,7 @@ export const pricingRoutes = new Hono<{ Bindings: Env }>()
           token: credentials.token,
           version: credentials.graphVersion,
           wabaId: credentials.wabaId,
-          ...body.data,
+          ...analyticsInput,
           granularity: "HALF_HOUR",
         });
         granularPoints = granular.points.length;
@@ -184,7 +250,14 @@ export const pricingRoutes = new Hono<{ Bindings: Env }>()
         });
       }
       const reconciliation = await pricingDb(c.env.DB).reconcilePendingCampaignCosts();
-      if (result.currency) await settingsDb(c.env.DB).set("pricing_currency", result.currency);
+      if (result.currency) {
+        if (channel)
+          await settingsDb(c.env.DB).set(
+            `pricing_currency:${channel.accountId}`,
+            result.currency,
+          );
+        await settingsDb(c.env.DB).set("pricing_currency", result.currency);
+      }
       return c.json({ ok: true, points: result.points.length + granularPoints, changed, currency: result.currency, reconciliation });
     } catch (error) {
       return c.json(
@@ -323,12 +396,15 @@ export const pricingRoutes = new Hono<{ Bindings: Env }>()
       }
     }
     const source = csv ? OFFICIAL_PRICING_PAGE : OFFICIAL_CALCULATOR_PAGE;
-    if (!csv) csv = await officialBrlRateCardCsv();
+    const pageEffectiveFrom = effectiveDateFromOfficialPage(officialPage);
+    if (!csv) csv = await officialBrlRateCardCsv(
+      Boolean(pageEffectiveFrom && pageEffectiveFrom >= OCTOBER_2026_PRICING_EFFECTIVE_FROM),
+    );
     if (!csv)
       return c.json({ error: "não foi possível obter as tarifas BRL na fonte oficial da Meta" }, 502);
     if (csv.length > 2_000_000)
       return c.json({ error: "a tabela oficial excede o limite de 2 MB" }, 413);
-    const effectiveFrom = effectiveDateFromOfficialCsv(csv) ?? effectiveDateFromOfficialPage(officialPage);
+    const effectiveFrom = effectiveDateFromOfficialCsv(csv) ?? pageEffectiveFrom;
     if (!effectiveFrom)
       return c.json({ error: "não foi possível identificar a vigência da tabela oficial" }, 502);
     const checksum = await sha256Hex(csv);

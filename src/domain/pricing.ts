@@ -3,6 +3,46 @@ import { parsePhoneNumberFromString } from "libphonenumber-js";
 
 export const PRICING_SOURCE =
   "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing";
+export const OCTOBER_2026_PRICING_EFFECTIVE_FROM = "2026-10-01";
+
+function timezoneOffsetMs(timeZone: string, date: Date): number {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(date);
+  const value = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const renderedAsUtc = Date.UTC(
+    Number(value.year), Number(value.month) - 1, Number(value.day),
+    Number(value.hour), Number(value.minute), Number(value.second),
+  );
+  return renderedAsUtc - date.getTime();
+}
+
+function localMidnightUtc(year: number, monthIndex: number, timeZone: string): number {
+  const approximate = Date.UTC(year, monthIndex, 1);
+  let resolved = approximate - timezoneOffsetMs(timeZone, new Date(approximate));
+  // Recalcula no instante resolvido para cobrir mudanca de offset na fronteira.
+  resolved = approximate - timezoneOffsetMs(timeZone, new Date(resolved));
+  return Math.floor(resolved / 1_000);
+}
+
+export function billingMonthBounds(
+  at: Date,
+  timeZone: string,
+): { startTimestamp: number; endTimestamp: number; month: string } {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit",
+  }).formatToParts(at);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const year = Number(values.year);
+  const month = Number(values.month);
+  if (!Number.isInteger(year) || !Number.isInteger(month)) throw new Error("Fuso de cobranca invalido");
+  return {
+    startTimestamp: localMidnightUtc(year, month - 1, timeZone),
+    endTimestamp: localMidnightUtc(year, month, timeZone),
+    month: `${year}-${String(month).padStart(2, "0")}`,
+  };
+}
 
 export type PricingCategory =
   | "MARKETING"
@@ -114,6 +154,7 @@ export function estimateCampaignCost(input: {
   serviceWindowOpen?: boolean;
   freeEntryPointOpen?: boolean;
   monthlyVolumeByMarket?: Record<string, number>;
+  monthlyVolumeComplete?: boolean;
 }): PricingEstimate {
   const category = normalizePricingCategory(input.category);
   const at = (input.at ?? new Date().toISOString()).slice(0, 10);
@@ -139,9 +180,9 @@ export function estimateCampaignCost(input: {
     return base;
   }
   const utilityFreeInServiceWindow =
-    category === "UTILITY" && input.serviceWindowOpen && at < "2026-10-01";
+    category === "UTILITY" && input.serviceWindowOpen && at < OCTOBER_2026_PRICING_EFFECTIVE_FROM;
   const serviceFreeInServiceWindow =
-    category === "SERVICE" && input.serviceWindowOpen && at < "2026-10-01";
+    category === "SERVICE" && input.serviceWindowOpen && at < OCTOBER_2026_PRICING_EFFECTIVE_FROM;
   if (input.freeEntryPointOpen || utilityFreeInServiceWindow || serviceFreeInServiceWindow) {
     return {
       ...base,
@@ -215,7 +256,10 @@ export function estimateCampaignCost(input: {
     base.breakdown = [];
     return base;
   }
-  const unknownTier = !input.monthlyVolumeByMarket;
+  const missingVolume = !input.monthlyVolumeByMarket && category !== "SERVICE";
+  const incompletePortfolio = Boolean(input.monthlyVolumeByMarket) &&
+    input.monthlyVolumeComplete === false && category !== "SERVICE";
+  const unknownTier = missingVolume || incompletePortfolio;
   return {
     ...base,
     state: "estimated",
@@ -223,9 +267,15 @@ export function estimateCampaignCost(input: {
     currency,
     effectiveFrom: [...effectiveDates].sort().at(-1) ?? null,
     confidence: unknownTier ? "low" : "high",
-    assumptions: unknownTier
-      ? ["Tier mensal ainda não confirmado; usada a faixa compatível com volume zero"]
-      : [],
+    assumptions: [
+      ...base.assumptions,
+      ...(missingVolume
+        ? ["Tier mensal ainda não confirmado; usada a faixa compatível com volume zero"]
+        : []),
+      ...(incompletePortfolio
+        ? ["Volume agregado somente das WABAs conectadas; inventário completo do portfólio não confirmado"]
+        : []),
+    ],
     unavailableReasons: [],
   };
 }

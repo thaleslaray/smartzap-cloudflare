@@ -24,7 +24,6 @@ import {
   useCampaignAction,
   useCampaignBatches,
   useResendSkippedCampaign,
-  useSetCampaignSchedule,
 } from "../hooks/useCampaigns";
 import { useExchangeRate } from "../hooks/useExchangeRate";
 import { StatusBadge } from "../components/StatusBadge";
@@ -128,7 +127,6 @@ export default function CampaignDetail() {
   const resume = useCampaignAction(id, "resume");
   const cancel = useCampaignAction(id, "cancel");
   const start = useCampaignAction(id, "dispatch");
-  const schedule = useSetCampaignSchedule(id);
   const resendSkipped = useResendSkippedCampaign(id);
   const dialogBackButton = useRef<HTMLButtonElement>(null);
   const filteredContacts = useMemo(
@@ -183,14 +181,12 @@ export default function CampaignDetail() {
     resume.isPending ||
     cancel.isPending ||
     start.isPending ||
-    schedule.isPending ||
     resendSkipped.isPending;
   const actionError =
     pause.error ??
     resume.error ??
     cancel.error ??
     start.error ??
-    schedule.error ??
     resendSkipped.error;
   const completedBatches = (batchesQuery.data?.items ?? []).filter(
     (batch) => batch.started_at && batch.completed_at,
@@ -287,7 +283,7 @@ export default function CampaignDetail() {
           {c.status === "scheduled" && (
             <button
               disabled={actionPending}
-              onClick={() => schedule.mutate(null)}
+              onClick={() => setConfirmCancel(true)}
               className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-zinc-900 px-4 py-2 text-sm font-medium text-zinc-300 hover:bg-white/5 hover:text-white disabled:opacity-50"
             >
               <Ban size={16} />

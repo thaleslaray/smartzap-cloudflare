@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:test'
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
-  assertPilotAudience, assertPilotCampaign, assertPilotRecipient, assertPilotTimeWindow, finishPilotAttempt,
+  assertPilotAudience, assertPilotCampaign, assertPilotRecipient, finishPilotAttempt,
   PilotSafetyError, pilotConfiguration, pilotLimit, pilotThrottleRate, reservePilotAttempt,
 } from '../src/domain/pilot'
 
@@ -84,21 +84,6 @@ describe('travas do piloto real', () => {
     expect(pilotLimit(productionEnv())).toBe(3)
   })
 
-  it('bloqueia o canário fora da janela de 09:00 a 20:00 BRT', () => {
-    const guarded = productionEnv({ PILOT_TIME_WINDOW_ENABLED: 'true' })
-    expect(() => assertPilotTimeWindow(guarded, new Date('2026-07-29T11:59:00Z')))
-      .toThrow(/09:00 e 20:00/)
-    expect(() => assertPilotTimeWindow(guarded, new Date('2026-07-29T12:00:00Z')))
-      .not.toThrow()
-    expect(() => assertPilotTimeWindow(guarded, new Date('2026-07-29T22:59:00Z')))
-      .not.toThrow()
-    expect(() => assertPilotTimeWindow(guarded, new Date('2026-07-29T23:00:00Z')))
-      .toThrow(/09:00 e 20:00/)
-    expect(() => assertPilotTimeWindow(productionEnv({
-      PILOT_TIME_WINDOW_ENABLED: 'true',
-      PILOT_SUPERVISED_OUTSIDE_WINDOW: 'true',
-    }), new Date('2026-07-29T23:00:00Z'))).not.toThrow()
-  })
 
   it('bloqueia tentativa quando a rodada ativa excede duas rodadas no dia', async () => {
     await env.DB.prepare(

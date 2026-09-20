@@ -5,7 +5,8 @@ import { normalizePhone } from "../domain/phone";
 import { contactsDb } from "../db/contacts";
 import { generateTemplateFactory } from "../ai/template-factory";
 import { generateFlowDefinition } from "../ai/flow-generator";
-import { getCredentials } from "../whatsapp/credentials";
+import { getCredentials, getCredentialsForChannelId } from "../whatsapp/credentials";
+import { whatsappChannelsDb } from "../db/whatsapp-channels";
 import { whatsappClient } from "../whatsapp/client";
 import {
   isSimpleTemplateSendSupported,
@@ -15,7 +16,6 @@ import {
 } from "../../shared/template-validation";
 import {
   assertPilotRecipient,
-  assertPilotTimeWindow,
   PilotSafetyError,
 } from "../domain/pilot";
 import { googleCalendarStatus } from "../integrations/google-calendar";
@@ -206,16 +206,46 @@ async function persistFlowPublication(
     )
     .run();
 }
+async function selectedFlowChannel(c: {
+  req: { query(name: string): string | undefined };
+  env: Env;
+}, requireExplicitForMultiple = false) {
+  const requestedChannelId = c.req.query("channelId")?.trim();
+  const channels = whatsappChannelsDb(c.env.DB);
+  const ambiguousSelection = requireExplicitForMultiple && !requestedChannelId &&
+    (await channels.list()).filter((item) => item.status === "active").length > 1;
+  const channel = requestedChannelId
+    ? await channels.getById(requestedChannelId)
+    : await channels.getDefault();
+  return {
+    channel,
+    invalidSelection: Boolean(requestedChannelId && !channel),
+    ambiguousSelection,
+  };
+}
+
+async function credentialsForFlow(env: Env, row: Record<string, unknown>) {
+  const channelId = typeof row.channel_id === "string" ? row.channel_id : "";
+  return channelId
+    ? getCredentialsForChannelId(env, channelId)
+    : getCredentials(env);
+}
+
 export const flowsRoutes = new Hono<{ Bindings: Env }>()
   .get("/", async (c) => {
+    const { channel, invalidSelection } = await selectedFlowChannel(c);
+    if (invalidSelection) return c.json({ error: "canal não encontrado" }, 404);
+    const channelWhere = "(channel_id=?1 OR (?2=1 AND channel_id IS NULL))";
+    const channelId = channel?.id ?? null;
+    const includeLegacy = !channel || channel.isDefault ? 1 : 0;
     const rawLimit = c.req.query("limit");
     const rawCursor = c.req.query("cursor");
     if (!rawLimit && !rawCursor) {
       return c.json({
         items: (
           await c.env.DB.prepare(
-            "SELECT * FROM flows ORDER BY updated_at DESC,id",
-          ).all()
+            `SELECT * FROM flows WHERE ${channelWhere} ORDER BY updated_at DESC,id`,
+          ).bind(channelId, includeLegacy).all()
         ).results.map((r) => decodeFlow(r as Record<string, unknown>)),
         nextCursor: null,
       });
@@ -239,12 +269,12 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
     const query = cursor
       ? c.env.DB.prepare(
           `SELECT * FROM flows
-           WHERE updated_at<?1 OR (updated_at=?1 AND id>?2)
-           ORDER BY updated_at DESC,id LIMIT ?3`,
-        ).bind(cursor.updatedAt, cursor.id, limit + 1)
+           WHERE ${channelWhere} AND (updated_at<?3 OR (updated_at=?3 AND id>?4))
+           ORDER BY updated_at DESC,id LIMIT ?5`,
+        ).bind(channelId, includeLegacy, cursor.updatedAt, cursor.id, limit + 1)
       : c.env.DB.prepare(
-          "SELECT * FROM flows ORDER BY updated_at DESC,id LIMIT ?1",
-        ).bind(limit + 1);
+          `SELECT * FROM flows WHERE ${channelWhere} ORDER BY updated_at DESC,id LIMIT ?3`,
+        ).bind(channelId, includeLegacy, limit + 1);
     const rows = (await query.all()).results as Array<Record<string, unknown>>;
     const page = rows.slice(0, limit);
     const last = page.at(-1);
@@ -259,6 +289,13 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
     if (!raw.ok) return c.json({ error: raw.error }, raw.status);
     const body = flowSchema.safeParse(raw.value);
     if (!body.success) return c.json({ error: "MiniApp inválido" }, 400);
+    const { channel, invalidSelection, ambiguousSelection } = await selectedFlowChannel(c, true);
+    if (invalidSelection) return c.json({ error: "canal não encontrado" }, 404);
+    if (ambiguousSelection)
+      return c.json({
+        error: "selecione o canal do WhatsApp para continuar",
+        code: "CHANNEL_REQUIRED",
+      }, 409);
     const validation = localFlowValidationResponse(
       body.data.definition || {},
       body.data.mapping || {},
@@ -267,10 +304,11 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
     const id = crypto.randomUUID();
     await ensureFlowCustomFieldDefinitions(c.env.DB, body.data.mapping || {});
     await c.env.DB.prepare(
-      "INSERT INTO flows(id,name,definition_json,mapping_json)VALUES(?1,?2,?3,?4)",
+      "INSERT INTO flows(id,channel_id,name,definition_json,mapping_json)VALUES(?1,?2,?3,?4,?5)",
     )
       .bind(
         id,
+        channel?.id ?? null,
         body.data.name,
         JSON.stringify(body.data.definition || {}),
         JSON.stringify(body.data.mapping || {}),
@@ -313,7 +351,11 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
     }
   })
   .get("/meta/health", async (c) => {
-    const credentials = await getCredentials(c.env);
+    const { channel, invalidSelection } = await selectedFlowChannel(c);
+    if (invalidSelection) return c.json({ ready: false, error: "canal não encontrado" }, 404);
+    const credentials = channel
+      ? await getCredentialsForChannelId(c.env, channel.id)
+      : await getCredentials(c.env);
     if (!credentials)
       return c.json({ ready: false, error: "Credenciais da Meta não configuradas" }, 400);
     let localKey: { valid: boolean; modulusLength: number | null; configured: boolean } = {
@@ -352,8 +394,9 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
         `SELECT id,name,meta_id,meta_status,status,meta_health_json,
                 meta_endpoint_uri,meta_data_api_version,meta_application_id,
                 local_revision,synced_revision,published_meta_id,published_revision
-         FROM flows WHERE meta_id IS NOT NULL ORDER BY updated_at DESC LIMIT 100`,
-      ).all()
+         FROM flows WHERE meta_id IS NOT NULL AND ${channel ? "channel_id=?1" : "channel_id IS NULL"}
+         ORDER BY updated_at DESC LIMIT 100`,
+      ).bind(...(channel ? [channel.id] : [])).all()
     ).results.map((row) => ({
       ...row,
       health: JSON.parse(String((row as Record<string, unknown>).meta_health_json || "null")),
@@ -385,7 +428,17 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
     });
   })
   .post("/meta/webhook-subscription", async (c) => {
-    const credentials = await getCredentials(c.env);
+    const { channel, invalidSelection, ambiguousSelection } =
+      await selectedFlowChannel(c, true);
+    if (invalidSelection) return c.json({ error: "canal não encontrado" }, 404);
+    if (ambiguousSelection)
+      return c.json({
+        error: "selecione o canal do WhatsApp para continuar",
+        code: "CHANNEL_REQUIRED",
+      }, 409);
+    const credentials = channel
+      ? await getCredentialsForChannelId(c.env, channel.id)
+      : await getCredentials(c.env);
     if (!credentials)
       return c.json({ error: "Credenciais da Meta não configuradas" }, 400);
     if (!credentials.verifyToken)
@@ -417,7 +470,11 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
           callbackUrl: callback.url,
           verifyToken: credentials.verifyToken,
         });
-      } else if (callback.target) {
+      } else if (callback.target || requestedScope === "overrides") {
+        // A restauração precisa usar as credenciais do próprio ambiente de
+        // destino. Sem target, a URL continua sendo a URL configurada e não
+        // aceita entrada arbitrária do cliente; o escopo apenas escolhe os
+        // overrides de maior precedência (WABA e número) em vez do App.
         await configureMetaWabaWebhookOverride({
           version: credentials.graphVersion,
           wabaId: credentials.wabaId,
@@ -446,11 +503,11 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
         ok: true,
         callbackUrl: callback.target && requestedScope === "app"
           ? probe.appWebhookCallbackUrl ?? callback.url
-          : callback.target
+          : callback.target || requestedScope === "overrides"
             ? probe.phoneWebhookCallbackUrl ?? callback.url
             : probe.appWebhookCallbackUrl ?? callback.url,
         qaCallbackTarget: callback.target,
-        qaCallbackScope: callback.target ? requestedScope ?? "overrides" : "app",
+        qaCallbackScope: requestedScope ?? (callback.target ? "overrides" : "app"),
         fields: probe.appWebhookFields,
         flowsSubscribed: probe.appWebhookFields.includes("flows"),
       });
@@ -539,7 +596,7 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
     const to = normalizePhone(input.data.to);
     if (!to) return c.json({ error: "telefone inválido" }, 400);
     const row = await c.env.DB.prepare(
-      `SELECT id,name,status,meta_status,meta_id,definition_json,
+      `SELECT id,channel_id,name,status,meta_status,meta_id,definition_json,
               published_meta_id,local_revision,synced_revision,
               (SELECT definition_json FROM flow_meta_versions v
                WHERE v.flow_local_id=flows.id AND v.meta_flow_id=flows.published_meta_id
@@ -563,11 +620,10 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
       return c.json({ error: "publique a MiniApp na Meta antes do teste publicado" }, 409);
     if (input.data.mode === "draft" && row.meta_status !== "DRAFT")
       return c.json({ error: "a versão atual não está em modo draft na Meta" }, 409);
-    const credentials = await getCredentials(c.env);
+    const credentials = await credentialsForFlow(c.env, row);
     if (!credentials) return c.json({ error: "Credenciais da Meta não configuradas" }, 400);
     try {
       assertPilotRecipient(c.env, to);
-      assertPilotTimeWindow(c.env);
     } catch (error) {
       if (error instanceof PilotSafetyError)
         return c.json({ error: error.message }, error.status);
@@ -640,7 +696,7 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
           409,
         );
     }
-    const credentials = await getCredentials(c.env);
+    const credentials = await credentialsForFlow(c.env, row);
     if (!credentials || !credentials.wabaId)
       return c.json({ error: "Credenciais da Meta não configuradas" }, 400);
     let flowJson: Record<string, unknown>;
@@ -891,7 +947,7 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
   .delete("/:id", async (c) => {
     const flowId = c.req.param("id");
     const row = await c.env.DB.prepare(
-      "SELECT id,meta_id,meta_status,published_meta_id FROM flows WHERE id=?1",
+      "SELECT id,channel_id,meta_id,meta_status,published_meta_id FROM flows WHERE id=?1",
     ).bind(flowId).first<Record<string, unknown>>();
     if (!row) return c.json({ error: "MiniApp não encontrado" }, 404);
 
@@ -912,7 +968,7 @@ export const flowsRoutes = new Hono<{ Bindings: Env }>()
       remoteVersions.set(publishedMetaId, "PUBLISHED");
 
     if (remoteVersions.size) {
-      const credentials = await getCredentials(c.env);
+      const credentials = await credentialsForFlow(c.env, row);
       if (!credentials)
         return c.json(
           { error: "Credenciais da Meta não configuradas; o MiniApp local foi preservado" },
@@ -1261,27 +1317,78 @@ const decodeProjectItem = (row: Record<string, unknown>): Record<string, unknown
   buttons_json: undefined,
   variables_json: undefined,
 });
+
+async function selectedTemplateProjectChannel(c: {
+  req: { query(name: string): string | undefined };
+  env: Env;
+}, requireExplicitForMultiple = false) {
+  const requestedChannelId = c.req.query("channelId")?.trim();
+  const channels = whatsappChannelsDb(c.env.DB);
+  const ambiguousSelection = requireExplicitForMultiple && !requestedChannelId &&
+    (await channels.list()).filter((item) => item.status === "active").length > 1;
+  const channel = requestedChannelId
+    ? await channels.getById(requestedChannelId)
+    : await channels.getDefault();
+  return {
+    channel,
+    invalidSelection: Boolean(requestedChannelId && !channel),
+    ambiguousSelection,
+  };
+}
+
+async function credentialsForTemplateProject(
+  env: Env,
+  projectId: string,
+) {
+  const project = await env.DB.prepare(
+    "SELECT channel_id FROM template_projects WHERE id=?1",
+  ).bind(projectId).first<{ channel_id: string | null }>();
+  if (!project) return { exists: false, credentials: null };
+  const credentials = project.channel_id
+    ? await getCredentialsForChannelId(env, project.channel_id)
+    : await getCredentials(env);
+  return { exists: true, credentials };
+}
 export const templateProjectsRoutes = new Hono<{ Bindings: Env }>()
-  .get("/", async (c) =>
-    c.json({
-      items: (
-        await c.env.DB.prepare(
-          `SELECT p.*,COUNT(i.id) template_count,COALESCE(SUM(CASE WHEN i.meta_status='APPROVED' THEN 1 ELSE 0 END),0) approved_count FROM template_projects p LEFT JOIN template_project_items i ON i.project_id=p.id GROUP BY p.id ORDER BY p.updated_at DESC,p.id`,
-        ).all()
-      ).results,
-    }),
-  )
+  .get("/", async (c) => {
+    const { channel, invalidSelection } = await selectedTemplateProjectChannel(c);
+    if (invalidSelection) return c.json({ error: "canal não encontrado" }, 404);
+    const filter = channel
+      ? channel.isDefault
+        ? "WHERE p.channel_id=?1 OR p.channel_id IS NULL"
+        : "WHERE p.channel_id=?1"
+      : "WHERE p.channel_id IS NULL";
+    const query = c.env.DB.prepare(
+      `SELECT p.*,COUNT(i.id) template_count,
+              COALESCE(SUM(CASE WHEN i.meta_status='APPROVED' THEN 1 ELSE 0 END),0) approved_count
+       FROM template_projects p
+       LEFT JOIN template_project_items i ON i.project_id=p.id
+       ${filter}
+       GROUP BY p.id ORDER BY p.updated_at DESC,p.id`,
+    );
+    const rows = channel ? await query.bind(channel.id).all() : await query.all();
+    return c.json({ items: rows.results });
+  })
   .post("/", async (c) => {
     const raw = await readJsonBody(c, 32_000);
     if (!raw.ok) return c.json({ error: raw.error }, raw.status);
     const body = projectSchema.safeParse(raw.value);
     if (!body.success) return c.json({ error: "projeto inválido" }, 400);
+    const { channel, invalidSelection, ambiguousSelection } =
+      await selectedTemplateProjectChannel(c, true);
+    if (invalidSelection) return c.json({ error: "canal não encontrado" }, 404);
+    if (ambiguousSelection)
+      return c.json({
+        error: "selecione o canal do WhatsApp para continuar",
+        code: "CHANNEL_REQUIRED",
+      }, 409);
     const id = crypto.randomUUID();
     await c.env.DB.prepare(
-      "INSERT INTO template_projects(id,title,strategy,prompt,source)VALUES(?1,?2,?3,?4,?5)",
+      "INSERT INTO template_projects(id,channel_id,title,strategy,prompt,source)VALUES(?1,?2,?3,?4,?5,?6)",
     )
       .bind(
         id,
+        channel?.id ?? null,
         body.data.title,
         body.data.strategy,
         body.data.prompt || null,
@@ -1357,12 +1464,21 @@ export const templateProjectsRoutes = new Hono<{ Bindings: Env }>()
         { error: "templates fora das regras da Meta", items: invalidItems },
         400,
       );
+    const { channel, invalidSelection, ambiguousSelection } =
+      await selectedTemplateProjectChannel(c, true);
+    if (invalidSelection) return c.json({ error: "canal não encontrado" }, 404);
+    if (ambiguousSelection)
+      return c.json({
+        error: "selecione o canal do WhatsApp para continuar",
+        code: "CHANNEL_REQUIRED",
+      }, 409);
     const projectId = crypto.randomUUID();
     const statements = [
       c.env.DB.prepare(
-        "INSERT INTO template_projects(id,title,strategy,prompt,source,template_count)VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO template_projects(id,channel_id,title,strategy,prompt,source,template_count)VALUES(?1,?2,?3,?4,?5,?6,?7)",
       ).bind(
         projectId,
+        channel?.id ?? null,
         body.data.title,
         body.data.strategy,
         body.data.prompt,
@@ -1409,9 +1525,13 @@ export const templateProjectsRoutes = new Hono<{ Bindings: Env }>()
     ).results as Array<Record<string, unknown>>;
     if (!items.length)
       return c.json({ error: "nenhum rascunho selecionado" }, 409);
-    const creds = await getCredentials(c.env);
+    const { exists, credentials: creds } = await credentialsForTemplateProject(
+      c.env,
+      c.req.param("id"),
+    );
+    if (!exists) return c.json({ error: "projeto não encontrado" }, 404);
     if (!creds?.wabaId)
-      return c.json({ error: "credenciais Meta não configuradas" }, 400);
+      return c.json({ error: "credenciais Meta não configuradas para o canal do projeto" }, 400);
     const client = whatsappClient(creds);
     const created: Array<{ id: string; name: string; metaId: string }> = [];
     const failed: Array<{ id: string; name: string; error: string }> = [];
@@ -1480,12 +1600,11 @@ export const templateProjectsRoutes = new Hono<{ Bindings: Env }>()
     return c.json({ created, failed }, failed.length ? 207 : 200);
   })
   .post("/:id/sync", async (c) => {
-    const project = await c.env.DB.prepare(
-      "SELECT id FROM template_projects WHERE id=?1",
-    )
-      .bind(c.req.param("id"))
-      .first();
-    if (!project) return c.json({ error: "projeto não encontrado" }, 404);
+    const { exists, credentials: creds } = await credentialsForTemplateProject(
+      c.env,
+      c.req.param("id"),
+    );
+    if (!exists) return c.json({ error: "projeto não encontrado" }, 404);
     const duplicate = await c.env.DB.prepare(
       "SELECT name,COUNT(*) total FROM template_project_items WHERE project_id=?1 GROUP BY name HAVING COUNT(*)>1 LIMIT 1",
     )
@@ -1499,9 +1618,8 @@ export const templateProjectsRoutes = new Hono<{ Bindings: Env }>()
         },
         409,
       );
-    const creds = await getCredentials(c.env);
     if (!creds?.wabaId)
-      return c.json({ error: "credenciais Meta não configuradas" }, 400);
+      return c.json({ error: "credenciais Meta não configuradas para o canal do projeto" }, 400);
     const remote = await whatsappClient(creds).fetchTemplates(creds.wabaId);
     let updated = 0;
     for (const template of remote) {

@@ -1,7 +1,7 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 import { handleDynamicBookingRequest } from "./dynamic-booking";
-import { getMetaSecrets } from "./credentials";
+import { getCredentialsForChannelId, getMetaSecrets } from "./credentials";
 
 export type FlowEndpointRequest = {
   action: "ping" | "INIT" | "data_exchange" | "BACK";
@@ -248,22 +248,15 @@ export async function handleFlowRequest(
   db: D1Database,
   request: FlowEndpointRequest,
   env?: Env,
+  verifiedAppSecrets?: string[],
 ): Promise<Record<string, unknown>> {
   if (request.action === "ping") return { data: { status: "active" } };
   if (request.data?.error) return { data: { acknowledged: true } };
   const reference = flowReference(request.flow_token);
   if (!reference) throw new Error("flow_token inválido");
-  if (request.version === "4.0") {
-    const meta = env ? await getMetaSecrets(env) : null;
-    if (!meta || !(await isValidFlowTokenSignature(
-      request.flow_token,
-      request.flow_token_signature,
-      meta.appSecret,
-    ))) throw new Error("flow_token_signature inválida");
-  }
   const row = await db
     .prepare(
-      `SELECT f.id,f.definition_json,fs.id submission_id,fs.status submission_status,
+      `SELECT f.id,f.channel_id,f.definition_json,fs.id submission_id,fs.status submission_status,
               fs.meta_flow_id,fs.from_phone,fs.created_at
        FROM flow_submissions fs
        JOIN flows f ON f.id=fs.flow_local_id
@@ -273,6 +266,7 @@ export async function handleFlowRequest(
     .bind(request.flow_token, reference)
     .first<{
       id: string;
+      channel_id: string | null;
       definition_json: string;
       submission_id: string;
       submission_status: string;
@@ -281,6 +275,18 @@ export async function handleFlowRequest(
       created_at: string;
     }>();
   if (!row) throw new Error("Submissão do flow_token não encontrada");
+  if (env && (request.version === "4.0" || verifiedAppSecrets)) {
+    const meta = row.channel_id
+      ? await getCredentialsForChannelId(env, row.channel_id)
+      : await getMetaSecrets(env);
+    if (!meta || (verifiedAppSecrets && !verifiedAppSecrets.includes(meta.appSecret)))
+      throw new Error("assinatura do app não corresponde ao canal da MiniApp");
+    if (request.version === "4.0" && !(await isValidFlowTokenSignature(
+      request.flow_token,
+      request.flow_token_signature,
+      meta.appSecret,
+    ))) throw new Error("flow_token_signature inválida");
+  }
   if (Date.parse(`${row.created_at.replace(" ", "T")}Z`) < Date.now() - 7 * 86_400_000)
     throw new Error("flow_token expirado");
 

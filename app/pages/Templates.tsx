@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import {
   ArrowUpRight,
@@ -63,6 +63,13 @@ type Template = {
 };
 type Tab = "meta" | "flows" | "forms" | "projects";
 type CreatedFlow = { id: string };
+type WhatsAppChannel = {
+  id: string;
+  displayPhoneNumber: string | null;
+  displayName: string | null;
+  isDefault: boolean;
+  status: string;
+};
 
 const categoryLabel = (value: string) =>
   value === "UTILITY"
@@ -137,11 +144,24 @@ export default function Templates() {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [showBulkDelete, setShowBulkDelete] = useState(false);
   const [showForm, setShowForm] = useState(false);
+  const [selectedChannelId, setSelectedChannelId] = useState(params.get("channelId") ?? "");
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: WhatsAppChannel[] }>("/api/whatsapp-channels"),
+  });
+  const activeChannels = channels.data?.channels.filter((channel) => channel.status === "active") ?? [];
+  useEffect(() => {
+    if (selectedChannelId || activeChannels.length === 0) return;
+    setSelectedChannelId((activeChannels.find((channel) => channel.isDefault) ?? activeChannels[0]).id);
+  }, [activeChannels, selectedChannelId]);
+  const channelSuffix = selectedChannelId
+    ? `?channelId=${encodeURIComponent(selectedChannelId)}`
+    : "";
   const quickCreateFlow = useMutation({
     mutationFn: () => {
       const now = new Date();
       const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}_${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
-      return api<CreatedFlow>("/api/flows", {
+      return api<CreatedFlow>(`/api/flows${channelSuffix}`, {
         method: "POST",
         body: JSON.stringify({ name: `flow_${stamp}` }),
       });
@@ -152,30 +172,30 @@ export default function Templates() {
     },
   });
   const query = useQuery({
-    queryKey: ["templates"],
-    queryFn: () => api<{ items: Template[] }>("/api/templates"),
+    queryKey: ["templates", selectedChannelId],
+    queryFn: () => api<{ items: Template[] }>(`/api/templates${channelSuffix}`),
   });
   const sync = useMutation({
     mutationFn: () =>
-      api<{ synced: number }>("/api/templates/sync", { method: "POST" }),
+      api<{ synced: number }>(`/api/templates/sync${channelSuffix}`, { method: "POST" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["templates"] }),
   });
   const clone = useMutation({
     mutationFn: (name: string) =>
-      api<{ id: string }>(`/api/templates/${encodeURIComponent(name)}/clone`, {
+      api<{ id: string }>(`/api/templates/${encodeURIComponent(name)}/clone${channelSuffix}`, {
         method: "POST",
       }),
     onSuccess: (draft) => {
       qc.invalidateQueries({ queryKey: ["templates"] });
-      navigate(`/templates/drafts/${draft.id}`);
+      navigate(`/templates/drafts/${draft.id}${channelSuffix}`);
     },
   });
   const remove = useMutation({
     mutationFn: (template: Template) =>
       api<{ ok: true }>(
         template.source === "draft" && template.id
-          ? `/api/templates/drafts/${template.id}`
-          : `/api/templates/${encodeURIComponent(template.name)}`,
+          ? `/api/templates/drafts/${template.id}${channelSuffix}`
+          : `/api/templates/${encodeURIComponent(template.name)}${channelSuffix}`,
         { method: "DELETE" },
       ),
     onSuccess: () => {
@@ -188,8 +208,8 @@ export default function Templates() {
       for (const template of templates) {
         await api<{ ok: true }>(
           template.source === "draft" && template.id
-            ? `/api/templates/drafts/${template.id}`
-            : `/api/templates/${encodeURIComponent(template.name)}`,
+            ? `/api/templates/drafts/${template.id}${channelSuffix}`
+            : `/api/templates/${encodeURIComponent(template.name)}${channelSuffix}`,
           { method: "DELETE" },
         );
       }
@@ -272,7 +292,7 @@ export default function Templates() {
             <div className="flex gap-2">
               <button
                 className="inline-flex h-9 min-w-40 items-center justify-center rounded-[10px] border border-primary-700 bg-primary-700 px-4 py-2 text-sm font-medium text-white hover:border-primary-600 hover:bg-primary-600"
-                onClick={() => navigate("/templates/drafts/new")}
+                onClick={() => navigate(`/templates/drafts/new${channelSuffix}`)}
               >
                 <Plus size={16} /> Criar template
               </button>
@@ -369,6 +389,34 @@ export default function Templates() {
       </div>
       {activeTab === "meta" ? (
         <>
+          {activeChannels.length > 0 && (
+            <Card className="flex flex-col gap-2 p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-sm font-medium text-[var(--ds-text-primary)]">Conta de templates</p>
+                <p className="text-xs text-[var(--ds-text-muted)]">Cada WABA possui seu próprio catálogo.</p>
+              </div>
+              <label className="grid gap-1 text-xs text-[var(--ds-text-muted)]">
+                Número remetente
+                <select
+                  aria-label="Número remetente dos templates"
+                  className={`${inputClass} min-w-64`}
+                  value={selectedChannelId}
+                  onChange={(event) => {
+                    setSelectedChannelId(event.target.value);
+                    setSelectedKeys(new Set());
+                    setSelected(null);
+                  }}
+                >
+                  {activeChannels.map((channel) => (
+                    <option key={channel.id} value={channel.id}>
+                      {channel.displayName || channel.displayPhoneNumber || channel.id}
+                      {channel.isDefault ? " (padrão)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </Card>
+          )}
           {sync.error && <PageError message={sync.error.message} />}
           {query.error && (
             <PageError
@@ -492,7 +540,7 @@ export default function Templates() {
                           onToggle={() => toggleTemplate(template)}
                           onClone={() =>
                             template.source === "draft" && template.id
-                              ? navigate(`/templates/drafts/${template.id}`)
+                              ? navigate(`/templates/drafts/${template.id}${channelSuffix}`)
                               : clone.mutate(template.name)
                           }
                           onCampaign={() =>
@@ -524,7 +572,7 @@ export default function Templates() {
                     onToggle={() => toggleTemplate(template)}
                     onClone={() =>
                       template.source === "draft" && template.id
-                        ? navigate(`/templates/drafts/${template.id}`)
+                        ? navigate(`/templates/drafts/${template.id}${channelSuffix}`)
                         : clone.mutate(template.name)
                     }
                     onCampaign={() =>
@@ -570,11 +618,14 @@ export default function Templates() {
           )}
         </>
       ) : activeTab === "flows" ? (
-        <FlowsTab />
+        <FlowsTab channelId={selectedChannelId} />
       ) : activeTab === "forms" ? (
         <FormsTab onCreate={() => setShowForm(true)} />
       ) : (
-        <ProjectsTab onCreate={() => navigate("/templates/new")} />
+        <ProjectsTab
+          channelId={selectedChannelId}
+          onCreate={() => navigate(`/templates/new${channelSuffix}`)}
+        />
       )}
       {showForm && <FormEditorFull onClose={() => setShowForm(false)} />}
     </div>
@@ -1085,7 +1136,7 @@ type FlowItem = {
   meta_id: string | null;
   updated_at: string;
 };
-function FlowsTab() {
+function FlowsTab({ channelId }: { channelId: string }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [filter, setFilter] = useState("ALL");
@@ -1093,9 +1144,12 @@ function FlowsTab() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [deleteFlow, setDeleteFlow] = useState<FlowItem | null>(null);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const channelSuffix = channelId
+    ? `?channelId=${encodeURIComponent(channelId)}`
+    : "";
   const query = useQuery({
-    queryKey: ["flows"],
-    queryFn: () => api<{ items: FlowItem[] }>("/api/flows"),
+    queryKey: ["flows", channelId],
+    queryFn: () => api<{ items: FlowItem[] }>(`/api/flows${channelSuffix}`),
   });
   const remove = useMutation({
     mutationFn: (id: string) => api(`/api/flows/${id}`, { method: "DELETE" }),
@@ -2079,15 +2133,18 @@ type ProjectItem = {
   created_at: string;
   updated_at: string;
 };
-function ProjectsTab({ onCreate }: { onCreate: () => void }) {
+function ProjectsTab({ channelId, onCreate }: { channelId: string; onCreate: () => void }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [deleting, setDeleting] = useState<ProjectItem | null>(null);
   const [operationError, setOperationError] = useState("");
+  const channelSuffix = channelId
+    ? `?channelId=${encodeURIComponent(channelId)}`
+    : "";
   const query = useQuery({
-    queryKey: ["template-projects"],
-    queryFn: () => api<{ items: ProjectItem[] }>("/api/template-projects"),
+    queryKey: ["template-projects", channelId],
+    queryFn: () => api<{ items: ProjectItem[] }>(`/api/template-projects${channelSuffix}`),
   });
   const remove = useMutation({
     mutationFn: (id: string) =>

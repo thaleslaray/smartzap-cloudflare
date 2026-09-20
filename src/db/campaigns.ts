@@ -7,6 +7,7 @@ export type Campaign = {
   total: number; sent: number; delivered: number; read: number; failed: number
   created_at: string; completed_at: string | null
   folder_id?: string | null
+  channel_id?: string | null
   tags?: Array<{ id: string; name: string; color: string | null }>
 }
 export type Counters = { total: number; sent: number; delivered: number; read: number; failed: number }
@@ -90,14 +91,14 @@ export function campaignsDb(db: D1Database) {
       return result.meta.changes === 1
     },
     async create(input: {
-      name: string; template_name: string; template_language?: string; scheduled_at?: string; variable_mapping_json?: string
+      name: string; template_name: string; template_language?: string; scheduled_at?: string; variable_mapping_json?: string; channel_id?: string
     }): Promise<Campaign> {
       const id = crypto.randomUUID()
       await db.prepare(
-        `INSERT INTO campaigns (id, name, template_name, template_language, status, scheduled_at, variable_mapping_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+        `INSERT INTO campaigns (id, name, template_name, template_language, status, scheduled_at, variable_mapping_json, channel_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE(?8,(SELECT id FROM whatsapp_channels WHERE is_default=1 LIMIT 1)))`
       ).bind(id, input.name, input.template_name, input.template_language ?? 'pt_BR',
-        'draft', input.scheduled_at ?? null, input.variable_mapping_json ?? null).run()
+        'draft', input.scheduled_at ?? null, input.variable_mapping_json ?? null, input.channel_id ?? null).run()
       return (await this.get(id))!
     },
     async duplicate(id: string): Promise<Campaign | null> {
@@ -107,11 +108,11 @@ export function campaignsDb(db: D1Database) {
       await db.batch([
         db.prepare(
           `INSERT INTO campaigns (id, name, template_name, template_language, status, scheduled_at,
-            variable_mapping_json, audience_definition_json, folder_id)
-           VALUES (?1, ?2, ?3, ?4, 'draft', NULL, ?5, ?6, ?7)`
+            variable_mapping_json, audience_definition_json, folder_id, channel_id)
+           VALUES (?1, ?2, ?3, ?4, 'draft', NULL, ?5, ?6, ?7, ?8)`
         ).bind(copyId, `Cópia de ${source.name}`.slice(0, 200), source.template_name,
           source.template_language, source.variable_mapping_json, source.audience_definition_json ?? null,
-          source.folder_id ?? null),
+          source.folder_id ?? null, source.channel_id ?? null),
         db.prepare(
           `INSERT OR IGNORE INTO campaign_tag_assignments (campaign_id, tag_id)
            SELECT ?1, tag_id FROM campaign_tag_assignments WHERE campaign_id = ?2`
@@ -144,7 +145,7 @@ export function campaignsDb(db: D1Database) {
     async get(id: string) {
       return db.prepare('SELECT * FROM campaigns WHERE id = ?1').bind(id).first<Campaign>()
     },
-    async list(opts: { q?: string; status?: CampaignStatus; folderId?: string; tagIds?: string[]; limit: number; offset: number }) {
+    async list(opts: { q?: string; status?: CampaignStatus; folderId?: string; tagIds?: string[]; channelId?: string; limit: number; offset: number }) {
       const where: string[] = []
       const binds: unknown[] = []
       if (opts.status) {
@@ -164,6 +165,10 @@ export function campaignsDb(db: D1Database) {
       if (opts.folderId) {
         where.push(`folder_id = ?${binds.length + 1}`)
         binds.push(opts.folderId)
+      }
+      if (opts.channelId) {
+        where.push(`channel_id = ?${binds.length + 1}`)
+        binds.push(opts.channelId)
       }
       for (const tagId of opts.tagIds ?? []) {
         where.push(`EXISTS (SELECT 1 FROM campaign_tag_assignments cta WHERE cta.campaign_id = campaigns.id AND cta.tag_id = ?${binds.length + 1})`)

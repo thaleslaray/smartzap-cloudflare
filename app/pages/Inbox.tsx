@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import {
   AlertCircle,
@@ -75,6 +76,12 @@ type Attendant = {
   is_active: boolean;
   access_count: number;
   permissions: { canView: boolean; canReply: boolean; canHandoff: boolean };
+};
+type InboxChannel = {
+  id: string;
+  displayName: string | null;
+  displayPhoneNumber: string | null;
+  status: string;
 };
 
 function timestamp(seconds: number | null) {
@@ -242,6 +249,7 @@ function messageFallback(
     interactive: "Resposta interativa",
     button: "Botão",
     unsupported: "Mensagem não suportada",
+    revoked: "Mensagem apagada",
   };
   return `[${labels[type] ?? type}]`;
 }
@@ -358,6 +366,7 @@ export default function Inbox() {
   );
   const [modeFilter, setModeFilter] = useState<"human" | "bot" | null>(null);
   const [labelFilter, setLabelFilter] = useState<string | null>(null);
+  const [channelFilter, setChannelFilter] = useState<string | null>(null);
   const [inboxSettings, setInboxSettings] = useState({
     retention_days: 365,
     human_mode_timeout_hours: 0,
@@ -375,6 +384,11 @@ export default function Inbox() {
     status: statusFilter ?? undefined,
     mode: modeFilter ?? undefined,
     labelId: labelFilter ?? undefined,
+    channelId: channelFilter ?? undefined,
+  });
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: InboxChannel[] }>("/api/whatsapp-channels"),
   });
   const conversation = useConversation(id);
   const messages = useConversationMessages(id, messagesPage);
@@ -384,7 +398,7 @@ export default function Inbox() {
   const generateDraft = useGenerateAiDraft(id);
   const createManualDraft = useCreateManualDraft(id);
   const uploadMedia = useUploadConversationMedia(id);
-  const inboxTemplates = useInboxTemplates();
+  const inboxTemplates = useInboxTemplates(conversation.data?.channel_id);
   const sendTemplate = useSendConversationTemplate(id);
   const reviewDraft = useReviewAiDraft(id);
   const sendDraft = useSendAiDraft(id);
@@ -411,7 +425,8 @@ export default function Inbox() {
   const activeFilterCount =
     Number(Boolean(statusFilter)) +
     Number(Boolean(modeFilter)) +
-    Number(Boolean(labelFilter));
+    Number(Boolean(labelFilter)) +
+    Number(Boolean(channelFilter));
   const visibleConversations = conversations.data?.items ?? [];
   const latestDraft = ai.data?.drafts.find(
     (draft) => draft.status === "pending_review" || draft.status === "approved",
@@ -700,6 +715,31 @@ export default function Inbox() {
                   ))}
                 </>
               ) : null}
+              {(channels.data?.channels.length ?? 0) > 1 && (
+                <>
+                  <div className="my-1 border-t border-[var(--ds-border-subtle)]" />
+                  <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-[var(--ds-text-muted)]">
+                    Número
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setChannelFilter(null)}
+                    className="block w-full rounded px-2 py-1.5 text-left text-xs text-[var(--ds-text-secondary)] hover:bg-[var(--ds-bg-hover)]"
+                  >
+                    Todos os números
+                  </button>
+                  {channels.data?.channels.map((channel) => (
+                    <button
+                      type="button"
+                      key={channel.id}
+                      onClick={() => setChannelFilter(channel.id)}
+                      className={`block w-full truncate rounded px-2 py-1.5 text-left text-xs ${channelFilter === channel.id ? "bg-[var(--ds-bg-hover)] text-[var(--ds-text-primary)]" : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-bg-hover)]"}`}
+                    >
+                      {channel.displayName || channel.displayPhoneNumber || channel.id}
+                    </button>
+                  ))}
+                </>
+              )}
               {activeFilterCount > 0 && (
                 <>
                   <div className="my-1 border-t border-[var(--ds-border-subtle)]" />
@@ -709,6 +749,7 @@ export default function Inbox() {
                       setStatusFilter(null);
                       setModeFilter(null);
                       setLabelFilter(null);
+                      setChannelFilter(null);
                     }}
                     className="block w-full rounded px-2 py-1.5 text-left text-xs text-[var(--ds-text-secondary)] hover:bg-[var(--ds-bg-hover)]"
                   >
@@ -1174,6 +1215,9 @@ export default function Inbox() {
                       className={`mt-1 flex items-center gap-1.5 px-1 text-[10px] text-[var(--ds-text-muted)] ${message.direction === "outbound" ? "flex-row-reverse" : ""}`}
                     >
                       <span>{messageTime(message.meta_timestamp)}</span>
+                      {message.edited_at !== null && message.revoked_at === null && (
+                        <span>Editada</span>
+                      )}
                       {message.direction === "outbound" &&
                         message.delivery_status && (
                           <span
