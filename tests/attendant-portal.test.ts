@@ -1,5 +1,5 @@
 import { env, SELF } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const token = `portal-${"a".repeat(32)}`;
 const headers = {
@@ -161,5 +161,67 @@ describe("portal do atendente", () => {
     expect(await response.json()).toEqual({
       error: "janela de atendimento de 24 horas encerrada",
     });
+  });
+  it("resolve o canal da própria conversa em vez do canal padrão", async () => {
+    const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 10);
+    const accountId = `attendant_account_${suffix}`;
+    const channelId = `attendant_channel_${suffix}`;
+    const phoneNumberId = `7${suffix}`;
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')",
+      ).bind(accountId, `8${suffix}`),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')",
+      ).bind(channelId, accountId, phoneNumberId),
+      env.DB.prepare(
+        "UPDATE conversations SET channel_id=?2 WHERE id=?1",
+      ).bind(conversationId, channelId),
+      env.DB.prepare(
+        "UPDATE conversation_messages SET phone_number_id=?2,channel_id=?3 WHERE conversation_id=?1",
+      ).bind(conversationId, phoneNumberId, channelId),
+      env.DB.prepare(
+        "UPDATE contacts SET phone='+5511999999999',wa_id='5511999999999' WHERE id=(SELECT contact_id FROM conversations WHERE id=?1)",
+      ).bind(conversationId),
+    ]);
+    try {
+      const fetchMock = vi.fn(async (url: string | URL) => {
+        expect(String(url)).toContain(`/${phoneNumberId}/messages`);
+        return new Response(JSON.stringify({ messages: [{ id: `wamid.${suffix}` }] }), {
+          status: 200,
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const response = await SELF.fetch(
+        `https://x.com/api/attendant/conversations/${conversationId}/reply`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            text: "Posso ajudar?",
+            requestKey: crypto.randomUUID(),
+          }),
+        },
+      );
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({
+        status: "accepted",
+        message_id: `wamid.${suffix}`,
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(await env.DB.prepare(
+        `SELECT channel_id,phone_number_id FROM conversation_draft_sends
+         WHERE message_id=?1`,
+      ).bind(`wamid.${suffix}`).first()).toEqual({
+        channel_id: channelId,
+        phone_number_id: phoneNumberId,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM whatsapp_channels WHERE id=?1").bind(channelId),
+        env.DB.prepare("DELETE FROM whatsapp_accounts WHERE id=?1").bind(accountId),
+      ]);
+    }
   });
 });

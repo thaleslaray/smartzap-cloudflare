@@ -1,9 +1,9 @@
 import { conversionsDb, type ClaimedConversion } from "../db/conversions";
-import { settingsDb } from "../db/settings";
+import { capiAccountsDb } from "../db/capi-accounts";
 import { assertConversionTime } from "../domain/conversions";
 import { redactOperationalDetail } from "../domain/redaction";
 import { broadcastToHub } from "../api/realtime";
-import { getCredentials } from "../whatsapp/credentials";
+import { getCredentialsForWaba } from "../whatsapp/credentials";
 import { businessMessagingCapi } from "../whatsapp/conversions";
 
 export type ConversionQueueEvent = {
@@ -23,22 +23,6 @@ export type ConversionProcessingResult =
   | { action: "retry"; delaySeconds: number };
 
 const MAX_QUEUE_ATTEMPTS = 5;
-
-async function configuration(env: Env) {
-  const settings = settingsDb(env.DB);
-  const [enabled, datasetId, verifiedWabaId, canaryEventId] = await Promise.all([
-    settings.get("capi_enabled"),
-    settings.get("capi_dataset_id"),
-    settings.get("capi_dataset_verified_waba_id"),
-    settings.get("capi_canary_event_id"),
-  ]);
-  return {
-    enabled: enabled === "true",
-    datasetId,
-    verifiedWabaId,
-    canaryEventId,
-  };
-}
 
 function retryDelay(attempts: number, requested?: number) {
   if (requested !== undefined)
@@ -66,7 +50,17 @@ export async function handleConversionQueueMessage(
 ): Promise<ConversionProcessingResult> {
   if (event.kind !== "conversion_delivery" || !/^[0-9a-f-]{36}$/i.test(event.eventId))
     return { action: "ack" };
-  const config = await configuration(env);
+  const owner = await env.DB.prepare(
+    `SELECT a.waba_id FROM conversion_events e
+     JOIN conversation_attributions a ON a.id=e.attribution_id
+     WHERE e.id=?1`,
+  ).bind(event.eventId).first<{ waba_id: string }>();
+  if (!owner) return { action: "ack" };
+  const account = await env.DB.prepare(
+    "SELECT id FROM whatsapp_accounts WHERE waba_id=?1",
+  ).bind(owner.waba_id).first<{ id: string }>();
+  if (!account) return { action: "ack" };
+  const config = await capiAccountsDb(env.DB).get(account.id);
   // Desativar a integração não perde fatos já registrados. O cron somente volta
   // a enfileirá-los quando o operador reativar uma configuração verificada.
   const isCanary = config.canaryEventId === event.eventId;
@@ -88,14 +82,13 @@ export async function handleConversionQueueMessage(
 
   if (
     !config.datasetId ||
-    config.datasetId !== claim.dataset_id ||
-    config.verifiedWabaId !== claim.waba_id
+    config.datasetId !== claim.dataset_id
   ) {
     await deferConfiguration(db, claim, "Dataset não está verificado para a WABA do evento");
     return { action: "ack" };
   }
-  const credentials = await getCredentials(env);
-  if (!credentials || credentials.wabaId !== claim.waba_id) {
+  const credentials = await getCredentialsForWaba(env, claim.waba_id);
+  if (!credentials) {
     await deferConfiguration(db, claim, "credenciais da WABA indisponíveis");
     return { action: "ack" };
   }
@@ -122,12 +115,10 @@ export async function handleConversionQueueMessage(
       fbtraceId: result.fbtraceId,
     });
     if (isCanary) {
-      const settings = settingsDb(env.DB);
-      await Promise.all([
-        settings.set("capi_canary_accepted_at", new Date().toISOString()),
-        settings.set("capi_canary_dataset_id", claim.dataset_id),
-        settings.set("capi_canary_waba_id", claim.waba_id),
-      ]);
+      await capiAccountsDb(env.DB).update(account.id, {
+        canaryAcceptedAt: new Date().toISOString(),
+        canaryDatasetId: claim.dataset_id,
+      });
     }
     await broadcastToHub(env, {
       type: "invalidate",
@@ -196,13 +187,13 @@ export async function handleConversionQueueMessage(
 }
 
 export async function sweepConversionOutbox(env: Env) {
-  const config = await configuration(env);
-  if ((!config.enabled && !config.canaryEventId) || !config.datasetId || !config.verifiedWabaId)
+  const configured = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM whatsapp_account_capi
+     WHERE dataset_id IS NOT NULL AND (enabled=1 OR canary_event_id IS NOT NULL)`,
+  ).first<{ total: number }>();
+  if (Number(configured?.total ?? 0) === 0)
     return { queued: 0, skipped: true };
-  const rows = await conversionsDb(env.DB).due(
-    100,
-    config.enabled ? null : config.canaryEventId,
-  );
+  const rows = await conversionsDb(env.DB).due(100, null);
   if (!rows.length) return { queued: 0, skipped: false };
   await env.CAPI_QUEUE.sendBatch(rows.map((row) => ({
     body: {

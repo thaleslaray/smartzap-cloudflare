@@ -445,7 +445,7 @@ export default function FlowBuilder() {
         </div>
       </div>
       {save.isSuccess && (
-        <div className="fixed right-6 top-6 z-50 flex w-80 items-center gap-2 rounded-lg border border-primary-900 bg-primary-950 p-4 text-sm text-primary-300">
+        <div className="pointer-events-none fixed right-6 top-6 z-50 flex w-80 items-center gap-2 rounded-lg border border-primary-900 bg-primary-950 p-4 text-sm text-primary-300">
           <Check size={16} /> MiniApp salva
         </div>
       )}

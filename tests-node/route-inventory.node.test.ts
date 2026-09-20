@@ -27,7 +27,7 @@ describe("inventário de rotas do gate", () => {
         ].includes(path),
     );
     expect([...authenticatedOperationalRoutes].sort()).toEqual(
-      [...new Set(["/", ...mountedStatic])].sort(),
+      [...new Set(mountedStatic)].sort(),
     );
   });
 

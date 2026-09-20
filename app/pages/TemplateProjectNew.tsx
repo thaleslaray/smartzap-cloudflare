@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-import { useNavigate } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import {
   ArrowLeft,
   ArrowRight,
@@ -62,6 +62,11 @@ const strategies = [
 
 export default function TemplateProjectNew() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const channelId = searchParams.get("channelId")?.trim() ?? "";
+  const channelSuffix = channelId
+    ? `?channelId=${encodeURIComponent(channelId)}`
+    : "";
   const [step, setStep] = useState<Step>("paste");
   const [content, setContent] = useState("");
   const [strategy, setStrategy] = useState<Strategy | null>(null);
@@ -99,7 +104,7 @@ export default function TemplateProjectNew() {
   });
   const save = useMutation({
     mutationFn: () =>
-      api<{ id: string }>("/api/template-projects/save-generated", {
+      api<{ id: string }>(`/api/template-projects/save-generated${channelSuffix}`, {
         method: "POST",
         body: JSON.stringify({
           title,

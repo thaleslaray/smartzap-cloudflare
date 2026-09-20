@@ -74,9 +74,11 @@ export function hashFile(path) {
 export function parseJourneyCatalog(markdown) {
   const journeys = [];
   for (const line of String(markdown).split(/\r?\n/)) {
-    if (!/^\| [A-Z0-9]+-\d+ \|/.test(line)) continue;
+    if (!/^\| [A-Z0-9]+(?:-[A-Z0-9]+)*-\d+ \|/.test(line)) continue;
     const cells = line.split("|").slice(1, -1).map((cell) => cell.trim());
     if (cells.length < 5) continue;
+    if (journeys.some((journey) => journey.id === cells[0]))
+      throw new Error(`ID de jornada duplicado: ${cells[0]}`);
     journeys.push({ id: cells[0], area: cells[1], state: cells[4] });
   }
   return journeys;

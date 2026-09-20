@@ -16,6 +16,20 @@ indisponibilidade, destrutividade, prechecks, postchecks e recuperação.
 e grava um checkpoint não secreto em `.smartzap/checkpoints/`. Sem bookmark ou
 versão ativa anterior, a migration é interrompida.
 
+Em uma instalação já existente, `MASTER_PASSWORD` e `SMARTZAP_VAULT_KEY` podem
+ser omitidos: o Wrangler preserva os secrets remotos e o atualizador não exige
+que o proprietário volte a conhecê-los. Informar ambos explicitamente continua
+permitido para uma rotação planejada; informar somente um é recusado para não
+produzir uma rotação parcial. Instalação nova continua exigindo os dois.
+
+Instalações rápidas criadas pelo provisionador usam inicialmente o ledger
+`smartzap_install_migrations`. No primeiro upgrade pelo fork, o atualizador só
+adota esse banco quando o nome do recurso pertence à instalação esperada, o
+setup está `ready`, a baseline oficial está registrada e o checkpoint de Worker
+e D1 já foi capturado. Ele então cria o guard da instalação e a ponte para
+`d1_migrations`; banco arbitrário, instalação incompleta ou ledger desconhecido
+é recusado sem escrita.
+
 Antes do inventário remoto, o comando também valida a sequência completa do
 manifesto e o SHA-256 de cada arquivo. Arquivo ausente, checksum divergente,
 salto de schema ou downgrade interrompem a execução antes de tocar a conta.

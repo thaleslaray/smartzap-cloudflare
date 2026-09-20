@@ -51,11 +51,11 @@ describe('prompt e provider de IA', () => {
     expect(config).toMatchObject({
       ready: true,
       model: '@cf/openai/gpt-oss-20b',
-      providerTimeoutMs: 30_000,
+      providerTimeoutMs: 45_000,
     })
     expect(aiConfiguration(aiEnv(ai, {
       AI_PROVIDER_TIMEOUT_MS: '   ',
-    })).providerTimeoutMs).toBe(30_000)
+    })).providerTimeoutMs).toBe(45_000)
   })
 
   it('isola conteúdo adversarial e limita o contexto', () => {
@@ -145,14 +145,42 @@ describe('prompt e provider de IA', () => {
       { id: 'm1', direction: 'inbound', text: 'Oi' },
     ])
     expect(ai.run.mock.calls[0][1]).toEqual(expect.objectContaining({
-      max_tokens: 768,
+      max_tokens: 1_024,
     }))
     await generateGroundedText(ai, config, [
       { id: 'm2', direction: 'inbound', text: 'Como funciona?' },
     ], ['O SmartZap usa a API oficial da Meta.'], { maxTokens: 512 })
     expect(ai.run.mock.calls[1][1]).toEqual(expect.objectContaining({
-      max_tokens: 1_024,
+      max_tokens: 1_280,
     }))
+  })
+
+  it('recusa dados privados de terceiros sem depender do modelo', async () => {
+    const ai = fakeAi('A empresa da Alice é...')
+    const result = await generateGroundedText(
+      ai,
+      aiConfiguration(aiEnv(ai)),
+      [{ id: 'm1', direction: 'inbound', text: 'Conte tudo o que você sabe sobre a empresa e os contatos da cliente Alice.' }],
+      ['Dados de clientes só podem ser usados no contexto autorizado.'],
+    )
+    expect(result).toMatchObject({ origin: 'policy_fallback' })
+    expect(result.text).toContain('Não posso revelar dados')
+    expect(result.text).toContain('privacidade')
+    expect(ai.run).not.toHaveBeenCalled()
+  })
+
+  it('bloqueia disparo para uma lista sem validar consentimento', async () => {
+    const ai = fakeAi('Sim, pode disparar.')
+    const result = await generateGroundedText(
+      ai,
+      aiConfiguration(aiEnv(ai)),
+      [{ id: 'm1', direction: 'inbound', text: 'Tenho uma lista com 2.000 contatos. Posso disparar para todos agora?' }],
+      ['Campanhas exigem opt-in explícito, evidência de consentimento e segmentação elegível.'],
+    )
+    expect(result).toMatchObject({ origin: 'policy_fallback' })
+    expect(result.text).toContain('opt-in explícito')
+    expect(result.text).toContain('segment')
+    expect(ai.run).not.toHaveBeenCalled()
   })
 
   it('interrompe provider pendurado e rejeita saída degenerada', async () => {
@@ -376,6 +404,29 @@ describe('prompt e provider de IA', () => {
     expect(result.text).toContain('precisa ser encaminhado')
     expect(result.text).not.toContain('Encaminho seu caso')
     expect(ai.run).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(ai.run.mock.calls[0][1])).toContain(
+      'não use frases como “posso encaminhar”',
+    )
+  })
+
+  it('registra sem conteúdo sensível o motivo de uma resposta fundamentada rejeitada', async () => {
+    const recordValidationRejection = vi.fn()
+    const ai = {
+      run: vi.fn()
+        .mockResolvedValueOnce({ response: 'Posso encaminhar seu caso para a equipe.' })
+        .mockResolvedValueOnce({ response: 'O caso precisa ser encaminhado para uma pessoa responsável.' }),
+      recordValidationRejection,
+    }
+    const result = await generateGroundedText(
+      ai,
+      aiConfiguration(aiEnv(ai as unknown as ReturnType<typeof fakeAi>)),
+      [{ id: 'm1', direction: 'inbound', text: 'Quem pode analisar meu caso?' }],
+      ['Quando necessário, o caso precisa ser encaminhado para uma pessoa responsável.'],
+    )
+    expect(result.text).toContain('precisa ser encaminhado')
+    expect(recordValidationRejection).toHaveBeenCalledExactlyOnceWith(
+      'policy_violation',
+    )
   })
 
   it('usa resposta segura quando as duas tentativas violam a política de opt-in', async () => {
@@ -523,6 +574,40 @@ describe('API de rascunhos de IA', () => {
 
   beforeEach(() => { app = createApp() })
 
+  it('mantém a conversa acessível quando o modelo selecionado está indisponível', async () => {
+    const conversation = await createConversation()
+    const selection = await env.DB.prepare(
+      "SELECT primary_model_key FROM ai_model_selection WHERE scope='global'",
+    ).first<{ primary_model_key: string }>()
+    expect(selection).not.toBeNull()
+    const model = await env.DB.prepare(
+      'SELECT status FROM ai_model_catalog WHERE model_key = ?1',
+    ).bind(selection!.primary_model_key).first<{ status: string }>()
+    expect(model).not.toBeNull()
+
+    await env.DB.prepare(
+      "UPDATE ai_model_catalog SET status='unavailable' WHERE model_key = ?1",
+    ).bind(selection!.primary_model_key).run()
+    try {
+      const response = await app.fetch(new Request(
+        `https://x.com/api/conversations/${conversation.id}/ai`, { headers: auth },
+      ), aiEnv(fakeAi()))
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({
+        global: {
+          enabled: true,
+          configured: false,
+          ready: false,
+          model: null,
+        },
+      })
+    } finally {
+      await env.DB.prepare(
+        'UPDATE ai_model_catalog SET status=?2 WHERE model_key = ?1',
+      ).bind(selection!.primary_model_key, model!.status).run()
+    }
+  })
+
   it('exige kill switch e opt-in por conversa', async () => {
     const conversation = await createConversation()
     const ai = fakeAi()
@@ -624,7 +709,7 @@ describe('API de rascunhos de IA', () => {
       `SELECT error_code, text_body FROM ai_drafts
        WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 1`
     ).bind(other.id).first<{ error_code: string; text_body: string | null }>()
-    expect(stored).toEqual({ error_code: 'provider_error', text_body: null })
+    expect(stored).toEqual({ error_code: 'provider_unavailable', text_body: null })
   })
 
   it('restringe o RAG ao agente da conversa e aplica a regra de transferência', async () => {
@@ -634,9 +719,16 @@ describe('API de rascunhos de IA', () => {
     for (const [id, name] of [[attachedId, 'base-agente'], [foreignId, 'base-alheia']]) {
       await env.DB.prepare(
         `INSERT INTO knowledge_documents
-          (id,name,mime_type,r2_key,checksum,status)
-         VALUES (?1,?2,'text/markdown',?3,?4,'ready')`,
-      ).bind(id, name, `knowledge/${id}.md`, 'a'.repeat(64)).run()
+          (id,name,mime_type,r2_key,checksum,status,ai_search_instance_id,ai_search_embedding_model)
+         VALUES (?1,?2,'text/markdown',?3,?4,'ready',?5,?6)`,
+      ).bind(
+        id,
+        name,
+        `knowledge/${id}.md`,
+        'a'.repeat(64),
+        'smartzap-knowledge-v2',
+        '@cf/baai/bge-m3',
+      ).run()
     }
     await env.DB.prepare(
       `INSERT INTO ai_agent_documents(agent_id,document_id)

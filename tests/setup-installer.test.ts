@@ -2,7 +2,11 @@ import { SELF, env } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleWebhookBatch } from "../src/queue/webhook-consumer";
 import type { MetaWebhookEvent } from "../src/api/webhook";
-import { workflowProbeOutputOk, workflowProbeStatusOk } from "../src/api/setup";
+import {
+  workflowProbeOutputOk,
+  workflowProbeStatusIsTerminalFailure,
+  workflowProbeStatusOk,
+} from "../src/api/setup";
 
 const AUTH = { "x-api-key": "dev-api-key", "content-type": "application/json" };
 
@@ -20,6 +24,14 @@ describe("instalação SmartZap", () => {
     expect(workflowProbeStatusOk({ status: "complete", output: { ok: true } })).toBe(true);
     expect(workflowProbeStatusOk({ status: "complete", output: { ok: false } })).toBe(false);
     expect(workflowProbeStatusOk({ status: "running" })).toBe(false);
+  });
+
+  it("trata unknown como transitório e encerra somente em falha terminal", () => {
+    expect(workflowProbeStatusIsTerminalFailure("unknown")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("queued")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("running")).toBe(false);
+    expect(workflowProbeStatusIsTerminalFailure("errored")).toBe(true);
+    expect(workflowProbeStatusIsTerminalFailure("terminated")).toBe(true);
   });
 
   it("executa um Workflow de diagnóstico antes de liberar a infraestrutura", async () => {
@@ -82,27 +94,76 @@ describe("instalação SmartZap", () => {
     expect(row?.ciphertext).not.toContain(token);
     expect(row?.ciphertext).not.toContain(appSecret);
     expect(row?.ciphertext).not.toContain(verifyToken);
+    expect(await env.DB.prepare(
+      `SELECT c.phone_number_id,a.waba_id,c.is_default,c.status
+       FROM whatsapp_channels c JOIN whatsapp_accounts a ON a.id=c.account_id
+       WHERE c.phone_number_id='111111111'`,
+    ).first()).toEqual({
+      phone_number_id: "111111111", waba_id: "222222222", is_default: 1, status: "active",
+    });
     const state = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH })
       .then((result) => result.json() as Promise<{ installation: { last_step: string } }>);
     expect(state.installation.last_step).toBe("meta");
   });
 
+  it("aceita Verify Token existente com menos de 16 caracteres", async () => {
+    const response = await SELF.fetch("https://x.com/api/setup/meta", {
+      method: "PUT",
+      headers: AUTH,
+      body: JSON.stringify({
+        token: `EA-test-${crypto.randomUUID()}-long-token`,
+        appId: "123456789",
+        appSecret: `secret-${crypto.randomUUID()}`,
+        verifyToken: "verify-123",
+        phoneId: "111111111",
+        wabaId: "222222222",
+        graphVersion: "v26.0",
+      }),
+    });
+
+    expect(response.status).toBe(200);
+  });
+
+  it("não troca o cofre do setup quando o número materializado é diferente", async () => {
+    const before = await env.DB.prepare(
+      "SELECT ciphertext,iv FROM secret_vault WHERE name='meta_credentials'",
+    ).first<{ ciphertext: string; iv: string }>();
+    const response = await SELF.fetch("https://x.com/api/setup/meta", {
+      method: "PUT",
+      headers: AUTH,
+      body: JSON.stringify({
+        token: `EA-other-${crypto.randomUUID()}-long-token`,
+        appId: "987654321",
+        appSecret: `other-${crypto.randomUUID()}`,
+        verifyToken: "verify-other",
+        phoneId: "333333333",
+        wabaId: "444444444",
+        graphVersion: "v26.0",
+      }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: "Esta instalação já usa Canais WhatsApp; altere número e WABA pela gestão de canais.",
+      code: "WHATSAPP_CHANNELS_REQUIRED",
+    });
+    expect(await env.DB.prepare(
+      "SELECT ciphertext,iv FROM secret_vault WHERE name='meta_credentials'",
+    ).first()).toEqual(before);
+    expect(await env.DB.prepare(
+      `SELECT c.phone_number_id,a.waba_id
+       FROM whatsapp_channels c JOIN whatsapp_accounts a ON a.id=c.account_id
+       WHERE c.is_default=1`,
+    ).first()).toEqual({ phone_number_id: "111111111", waba_id: "222222222" });
+  });
+
   it("configura app, WABA e número usando o Verify Token guardado no cofre", async () => {
-    await env.DB.batch([
-      env.DB.prepare(
-        "INSERT INTO settings(key,value)VALUES('whatsapp_phone_id','11111') ON CONFLICT(key) DO UPDATE SET value='11111'",
-      ),
-      env.DB.prepare(
-        "INSERT INTO settings(key,value)VALUES('whatsapp_waba_id','22222') ON CONFLICT(key) DO UPDATE SET value='22222'",
-      ),
-    ]);
     const callbackUrl = "https://x.com/webhook";
     const replies = [
       { success: true },
       { success: true },
       { success: true },
       {
-        id: "11111",
+        id: "111111111",
         status: "CONNECTED",
         platform_type: "CLOUD_API",
         account_mode: "LIVE",
@@ -114,8 +175,8 @@ describe("instalação SmartZap", () => {
           application: callbackUrl,
         },
       },
-      { id: "22222" },
-      { data: [{ id: "11111" }] },
+      { id: "222222222" },
+      { data: [{ id: "111111111" }] },
       {
         data: [{
           whatsapp_business_api_data: { id: "123456789" },
@@ -159,8 +220,8 @@ describe("instalação SmartZap", () => {
     expect(fetchMock).toHaveBeenCalledTimes(9);
     const calls = fetchMock.mock.calls as unknown as Array<[string, RequestInit]>;
     expect(String(calls[0]?.[0])).toContain("/123456789/subscriptions");
-    expect(String(calls[1]?.[0])).toContain("/22222/subscribed_apps");
-    expect(String(calls[2]?.[0])).toContain("/11111");
+    expect(String(calls[1]?.[0])).toContain("/222222222/subscribed_apps");
+    expect(String(calls[2]?.[0])).toContain("/111111111");
     const appBody = new URLSearchParams(String(calls[0]?.[1]?.body));
     const wabaBody = JSON.parse(String(calls[1]?.[1]?.body)) as {
       override_callback_uri: string;
@@ -185,13 +246,13 @@ describe("instalação SmartZap", () => {
     });
   });
 
-  it("não libera o núcleo sem evidência de Meta, templates e read", async () => {
+  it("não libera o núcleo sem evidência de Meta, templates e entrega", async () => {
     const response = await SELF.fetch("https://x.com/api/setup/complete", { method: "POST", headers: AUTH });
     expect(response.status).toBe(409);
     expect((await response.json() as { error: string }).error).toContain("núcleo ainda não está verde");
   });
 
-  it("exige sent, delivered e read mesmo quando os callbacks chegam fora de ordem", async () => {
+  it("não aceita sent isolado e libera com delivered sem exigir read", async () => {
     const messageId = `wamid.${crypto.randomUUID()}`;
     await env.DB.prepare(
       `INSERT INTO settings(key,value,updated_at) VALUES('setup_test_message_id',?1,datetime('now'))
@@ -202,7 +263,7 @@ describe("instalação SmartZap", () => {
        VALUES(?1,?2,'{}',datetime('now'),'message_status')`,
     ).bind(messageId, status).run();
 
-    await insert("read");
+    await insert("sent");
     let response = await SELF.fetch("https://x.com/api/setup/test-message/status", { headers: AUTH });
     expect((await response.json() as { status: string }).status).toBe("incomplete");
     const premature = await env.DB.prepare(
@@ -211,17 +272,16 @@ describe("instalação SmartZap", () => {
     expect(premature?.status).not.toBe("passed");
 
     await insert("delivered");
-    await insert("sent");
     response = await SELF.fetch("https://x.com/api/setup/test-message/status", { headers: AUTH });
-    expect((await response.json() as { status: string }).status).toBe("read");
+    expect((await response.json() as { status: string }).status).toBe("delivered");
     const completed = await env.DB.prepare(
       "SELECT status,detail FROM setup_checks WHERE id='real_message'",
     ).first<{ status: string; detail: string }>();
     expect(completed).toMatchObject({ status: "passed" });
-    expect(completed?.detail).toContain("sent → delivered → read");
+    expect(completed?.detail).toContain("leitura não confirmada");
   });
 
-  it("promove automaticamente o gate quando a Queue recebe o último callback", async () => {
+  it("read sozinho comprova entrega e callbacks posteriores preservam instalação pronta", async () => {
     const messageId = `wamid.${crypto.randomUUID()}`;
     await env.DB.prepare(
       `INSERT INTO settings(key,value,updated_at) VALUES('setup_test_message_id',?1,datetime('now'))
@@ -246,10 +306,9 @@ describe("instalação SmartZap", () => {
     });
 
     await handleWebhookBatch([statusEvent("read")], env);
-    await handleWebhookBatch([statusEvent("delivered")], env);
     expect((await env.DB.prepare(
       "SELECT status FROM setup_checks WHERE id='real_message'",
-    ).first<{ status: string }>())?.status).toBe("pending");
+    ).first<{ status: string }>())?.status).toBe("passed");
 
     await handleWebhookBatch([statusEvent("sent")], env);
     const completed = await env.DB.prepare(
@@ -260,7 +319,11 @@ describe("instalação SmartZap", () => {
     ).first<{ last_step: string }>();
     expect(completed).toMatchObject({ status: "passed" });
     expect(completed?.detail).toContain("automaticamente");
-    expect(installation?.last_step).toBe("real_message_read");
+    expect(installation?.last_step).toBe("real_message_delivered");
+    await env.DB.prepare("UPDATE setup_installation SET status='ready' WHERE id=1").run();
+    await handleWebhookBatch([statusEvent("delivered")], env);
+    expect((await env.DB.prepare("SELECT status FROM setup_installation WHERE id=1")
+      .first<{ status: string }>())?.status).toBe("ready");
     expect((await env.DB.prepare(
       `SELECT status,apply_state,last_apply_error FROM status_events
        WHERE message_id=?1 ORDER BY CASE status
@@ -272,15 +335,16 @@ describe("instalação SmartZap", () => {
     ]);
   });
 
-  it("não mantém a liberação quando um gate operacional deixa de estar verde", async () => {
+  it("mantém a instalação concluída e sinaliza separadamente uma degradação operacional", async () => {
     await env.DB.prepare(
       `INSERT INTO settings(key,value,updated_at) VALUES('setup_complete','true',datetime('now'))
        ON CONFLICT(key) DO UPDATE SET value='true',updated_at=excluded.updated_at`,
     ).run();
     const state = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH })
-      .then((result) => result.json() as Promise<{ complete: boolean; infrastructure: { cron: boolean } }>);
+      .then((result) => result.json() as Promise<{ complete: boolean; healthy: boolean; infrastructure: { cron: boolean } }>);
     expect(state.infrastructure.cron).toBe(false);
-    expect(state.complete).toBe(false);
+    expect(state.complete).toBe(true);
+    expect(state.healthy).toBe(false);
     await env.DB.prepare("UPDATE settings SET value='false' WHERE key='setup_complete'").run();
   });
 
@@ -296,7 +360,7 @@ describe("instalação SmartZap", () => {
     await env.DB.prepare("DELETE FROM setup_checks WHERE id='cron_config'").run();
   });
 
-  it("exige heartbeat real quando a confirmação inicial do cron envelhece", async () => {
+  it("exige conclusão real quando a confirmação inicial do cron envelhece", async () => {
     await env.DB.prepare(
       `INSERT INTO setup_checks(id,status,detail,checked_at)
        VALUES('cron_config','passed','confirmado pela API',datetime('now','-31 minutes'))
@@ -305,6 +369,33 @@ describe("instalação SmartZap", () => {
     const state = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH })
       .then((result) => result.json() as Promise<{ infrastructure: { cron: boolean } }>);
     expect(state.infrastructure.cron).toBe(false);
+    await env.DB.prepare("DELETE FROM setup_checks WHERE id='cron_config'").run();
+  });
+
+  it("reconhece manutenção concluída e informa os horários", async () => {
+    const now = new Date().toISOString();
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('cron_last_result',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(JSON.stringify({ status: "succeeded", startedAt: now, finishedAt: now, failures: [] })).run();
+    const result = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH }).then((r) => r.json()) as any;
+    expect(result.infrastructure.cron).toBe(true);
+    expect(result.maintenance).toEqual({ state: "healthy", startedAt: now, finishedAt: now, failures: [] });
+    await env.DB.prepare("DELETE FROM settings WHERE key='cron_last_result'").run();
+  });
+
+  it("não confunde início com sucesso e preserva falha mesmo com configuração recente", async () => {
+    const now = new Date().toISOString();
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('cron_last_run',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(now).run();
+    const started = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH }).then((r) => r.json()) as any;
+    expect(started.infrastructure.cron).toBe(false);
+    await env.DB.prepare("INSERT INTO setup_checks(id,status,checked_at) VALUES('cron_config','passed',datetime('now')) ON CONFLICT(id) DO UPDATE SET status='passed',checked_at=excluded.checked_at").run();
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('cron_last_result',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(JSON.stringify({ status: "failed", startedAt: now, finishedAt: now, failures: ["Atualização dos modelos de IA", "Detalhe interno que não deve ser exposto"] })).run();
+    const failed = await SELF.fetch("https://x.com/api/setup/status", { headers: AUTH }).then((r) => r.json()) as any;
+    expect(failed.infrastructure.cron).toBe(false);
+    expect(failed.maintenance.state).toBe("failed");
+    expect(failed.maintenance.failures).toEqual(["Atualização dos modelos de IA"]);
+    expect(JSON.stringify(failed)).not.toContain("Detalhe interno");
+    await env.DB.prepare("DELETE FROM settings WHERE key IN ('cron_last_result','cron_last_run')").run();
     await env.DB.prepare("DELETE FROM setup_checks WHERE id='cron_config'").run();
   });
 });

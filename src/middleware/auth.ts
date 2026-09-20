@@ -26,6 +26,24 @@ export function allowsQaMutationKey(environment: string): boolean {
   return environment === 'staging' || environment === 'test'
 }
 
+/**
+ * Confere a credencial destrutiva/mutável de QA sem aceitar sessão de usuário
+ * nem a API key operacional. Rotas de homologação paga usam esta segunda
+ * guarda para permanecerem impossíveis em preview e produção, mesmo quando o
+ * chamador já passou pelo requireAuth geral.
+ */
+export async function hasValidQaMutationCredential(
+  c: Context<{ Bindings: Env }>,
+): Promise<boolean> {
+  const mutationKey = c.req.header('x-qa-mutation-key')
+  return Boolean(
+    mutationKey
+    && allowsQaMutationKey(c.env.ENVIRONMENT)
+    && c.env.QA_STAGING_MUTATION_API_KEY
+    && await timingSafeEqualStr(mutationKey, c.env.QA_STAGING_MUTATION_API_KEY),
+  )
+}
+
 export async function requireAuth(c: Context<{ Bindings: Env }>, next: Next) {
   const path = new URL(c.req.url).pathname
   if (PUBLIC.has(path)) return next()
@@ -36,13 +54,7 @@ export async function requireAuth(c: Context<{ Bindings: Env }>, next: Next) {
 
   // 2) Credencial mutável exclusiva para fixtures de carga/homologação no
   // staging e no runtime de teste. Preview e produção falham fechados.
-  const mutationKey = c.req.header('x-qa-mutation-key')
-  if (
-    mutationKey &&
-    allowsQaMutationKey(c.env.ENVIRONMENT) &&
-    c.env.QA_STAGING_MUTATION_API_KEY &&
-    (await timingSafeEqualStr(mutationKey, c.env.QA_STAGING_MUTATION_API_KEY))
-  ) return next()
+  if (await hasValidQaMutationCredential(c)) return next()
 
   // 3) Credencial técnica exclusiva para homologação remota. Ela nunca pode
   // autorizar mutações: mesmo que vaze, POST/PATCH/PUT/DELETE continuam 401.

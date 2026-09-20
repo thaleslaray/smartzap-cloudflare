@@ -9,6 +9,7 @@ export type ConversationDraftSend = {
   conversation_id: string
   contact_id: string
   phone_number_id: string
+  channel_id: string | null
   phone_hash: string
   status: ConversationSendStatus
   message_id: string | null
@@ -38,6 +39,7 @@ export type DraftSendCandidate = {
   latest_inbound_id: string | null
   latest_inbound_at: number | null
   phone_number_id: string | null
+  channel_id: string | null
 }
 
 export type OutboundMaterialization = {
@@ -86,9 +88,9 @@ export function conversationSendsDb(db: D1Database) {
       db.prepare(
         `INSERT OR IGNORE INTO conversation_messages
            (id, conversation_id, contact_id, direction, message_type, text_body,
-            content_json, phone_number_id, meta_timestamp)
+            content_json, phone_number_id, meta_timestamp, channel_id)
          SELECT ?2, s.conversation_id, s.contact_id, 'outbound', ?5, d.text_body,
-                ?4, s.phone_number_id, ?3
+                ?4, s.phone_number_id, ?3, s.channel_id
          FROM conversation_draft_sends s JOIN ai_drafts d ON d.id = s.draft_id
          WHERE s.id = ?1 AND d.text_body IS NOT NULL`
       ).bind(sendId, messageId, timestamp, content, messageType),
@@ -126,7 +128,7 @@ export function conversationSendsDb(db: D1Database) {
       return db.prepare(
         `SELECT d.id AS draft_id, d.conversation_id, v.contact_id,
                 d.status AS draft_status, d.model AS draft_model, d.text_body, d.source_message_id,
-                v.ai_enabled, c.phone, c.user_id, c.parent_user_id,
+                v.ai_enabled, c.phone, c.user_id, c.parent_user_id, v.channel_id,
                 (SELECT m.id FROM conversation_messages m
                  WHERE m.conversation_id = v.id AND m.direction = 'inbound'
                  ORDER BY m.meta_timestamp DESC, m.id DESC LIMIT 1) AS latest_inbound_id,
@@ -164,8 +166,8 @@ export function conversationSendsDb(db: D1Database) {
       const result = await db.prepare(
         `INSERT OR IGNORE INTO conversation_draft_sends
            (id, request_key, draft_id, conversation_id, contact_id,
-            phone_number_id, phone_hash)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+            phone_number_id, phone_hash, channel_id)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?9
          WHERE EXISTS (
            SELECT 1 FROM ai_drafts
            WHERE id = ?3 AND conversation_id = ?4 AND status = 'approved'
@@ -174,7 +176,7 @@ export function conversationSendsDb(db: D1Database) {
            WHERE created_at >= datetime('now', '-1 day')
          ) < ?8`
       ).bind(input.id, input.requestKey, c.draft_id, c.conversation_id, c.contact_id,
-        c.phone_number_id, input.phoneHash, input.dailyLimit).run()
+        c.phone_number_id, input.phoneHash, input.dailyLimit, c.channel_id).run()
 
       const byRequest = await db.prepare(
         'SELECT * FROM conversation_draft_sends WHERE request_key = ?1'

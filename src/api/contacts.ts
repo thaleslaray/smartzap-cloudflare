@@ -103,7 +103,7 @@ export const contactsRoutes = new Hono<{ Bindings: Env }>()
           { phone, name: body.data.name, email: body.data.email?.toLowerCase() },
           OPT_IN_DECLARATION,
         )
-      : await contactsDb(c.env.DB).create({
+      : await contactsDb(c.env.DB).createIfAbsent({
           phone,
           name: body.data.name,
           email: body.data.email?.toLowerCase(),

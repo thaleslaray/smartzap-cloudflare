@@ -22,3 +22,81 @@ describe('política canônica no simulador de agente', () => {
     })
   })
 })
+
+describe('homologação isolada de modelo', () => {
+  it('não aceita API key operacional na rota de candidatos', async () => {
+    const response = await SELF.fetch(
+      'https://x.com/api/agents/agent_commercial/homologation-test',
+      {
+        method: 'POST',
+        headers: AUTH,
+        body: JSON.stringify({
+          modelKey: 'openai:openai/gpt-5.6-sol',
+          message: 'Olá',
+        }),
+      },
+    )
+    expect(response.status).toBe(404)
+  })
+
+  it('aceita candidato somente com chave mutável e mantém a falha fechada sem fonte', async () => {
+    const created = await SELF.fetch('https://x.com/api/agents', {
+      method: 'POST',
+      headers: AUTH,
+      body: JSON.stringify({
+        name: 'Agente candidato isolado',
+        description: '',
+        instructions: 'Use somente a base.',
+        active: false,
+        temperature: 0.2,
+        max_tokens: 256,
+        debounce_ms: 0,
+        rag_similarity_threshold: 0.2,
+        rag_max_results: 5,
+        handoff_enabled: true,
+        handoff_instructions: 'Encaminhe quando faltar fonte.',
+      }),
+    })
+    const { id } = await created.json() as { id: string }
+    const response = await SELF.fetch(
+      `https://x.com/api/agents/${id}/homologation-test`,
+      {
+        method: 'POST',
+        headers: {
+          'x-qa-mutation-key': 'dev-mutation-key',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          modelKey: 'openai:openai/gpt-5.6-sol',
+          message: 'Qual é o horário?',
+        }),
+      },
+    )
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      text: 'Este agente ainda não possui documentos vinculados. O caso precisa ser encaminhado para uma pessoa.',
+      grounded: false,
+    })
+  })
+
+  it('recusa modelo inexistente antes de executar o agente', async () => {
+    const response = await SELF.fetch(
+      'https://x.com/api/agents/agent_commercial/homologation-test',
+      {
+        method: 'POST',
+        headers: {
+          'x-qa-mutation-key': 'dev-mutation-key',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          modelKey: 'openai:model-inexistente',
+          message: 'Olá',
+        }),
+      },
+    )
+    expect(response.status).toBe(409)
+    expect(await response.json()).toEqual({
+      error: 'modelo não está disponível para homologação',
+    })
+  })
+})

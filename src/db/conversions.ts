@@ -132,14 +132,15 @@ export function conversionsDb(db: D1Database) {
       return rows.map(publicAttribution);
     },
 
-    async listCanaryCandidates(limit = 20) {
+    async listCanaryCandidates(limit = 20, wabaId?: string) {
       const since = Math.floor(Date.now() / 1000) - 7 * 86400;
       const rows = (await db.prepare(
         `SELECT a.* FROM conversation_attributions a
          WHERE a.attribution_kind='ctwa' AND a.ctwa_clid IS NOT NULL
            AND a.occurred_at>=?1
-         ORDER BY a.occurred_at DESC,a.id DESC LIMIT ?2`,
-      ).bind(since, Math.max(1, Math.min(limit, 50))).all<AttributionRow>()).results;
+           AND (?2 IS NULL OR a.waba_id=?2)
+         ORDER BY a.occurred_at DESC,a.id DESC LIMIT ?3`,
+      ).bind(since, wabaId ?? null, Math.max(1, Math.min(limit, 50))).all<AttributionRow>()).results;
       return rows.map(publicAttribution);
     },
 
@@ -406,7 +407,7 @@ export function conversionsDb(db: D1Database) {
       ).bind(eventId).first<Record<string, unknown>>();
     },
 
-    async summary(days: 7 | 30 | 90) {
+    async summary(days: 7 | 30 | 90, wabaId?: string) {
       const since = Math.floor(Date.now() / 1000) - days * 86400;
       const [totals, revenues, statuses, daily, failures, attributions, latency] = await Promise.all([
         db.prepare(
@@ -420,41 +421,48 @@ export function conversionsDb(db: D1Database) {
              COALESCE(SUM(attribution_status='unknown'),0) AS attribution_unknown
            FROM conversion_events e JOIN conversion_outbox o ON o.event_id=e.id
            WHERE e.event_time>=?1 AND e.lifecycle_status='active'
-             AND o.status<>'cancelled'`,
-        ).bind(since).first(),
+             AND o.status<>'cancelled'
+             AND (?2 IS NULL OR e.attribution_id IN (SELECT id FROM conversation_attributions WHERE waba_id=?2))`,
+        ).bind(since, wabaId ?? null).first(),
         db.prepare(
           `SELECT currency,COALESCE(SUM(value_minor),0) AS value_minor
            FROM conversion_events e JOIN conversion_outbox o ON o.event_id=e.id
            WHERE event_time>=?1 AND event_name='Purchase'
              AND e.lifecycle_status='active' AND o.status<>'cancelled'
+             AND (?2 IS NULL OR e.attribution_id IN (SELECT id FROM conversation_attributions WHERE waba_id=?2))
            GROUP BY currency ORDER BY currency`,
-        ).bind(since).all(),
+        ).bind(since, wabaId ?? null).all(),
         db.prepare(
           `SELECT status,COUNT(*) AS total FROM conversion_outbox o
            JOIN conversion_events e ON e.id=o.event_id
-           WHERE e.event_time>=?1 GROUP BY status`,
-        ).bind(since).all(),
+           WHERE e.event_time>=?1
+             AND (?2 IS NULL OR e.attribution_id IN (SELECT id FROM conversation_attributions WHERE waba_id=?2))
+           GROUP BY status`,
+        ).bind(since, wabaId ?? null).all(),
         db.prepare(
           `SELECT date(e.event_time,'unixepoch') AS day,e.event_name,COUNT(*) AS total,
                   COALESCE(SUM(e.value_minor),0) AS value_minor
            FROM conversion_events e JOIN conversion_outbox o ON o.event_id=e.id
            WHERE e.event_time>=?1 AND e.lifecycle_status='active'
              AND o.status<>'cancelled'
+             AND (?2 IS NULL OR e.attribution_id IN (SELECT id FROM conversation_attributions WHERE waba_id=?2))
            GROUP BY day,event_name ORDER BY day`,
-        ).bind(since).all(),
+        ).bind(since, wabaId ?? null).all(),
         db.prepare(
           `SELECT e.id,e.event_name,e.event_time,o.status,o.attempts,
                   o.last_error_detail,o.last_error_code
            FROM conversion_events e JOIN conversion_outbox o ON o.event_id=e.id
            WHERE e.event_time>=?1 AND o.status IN
              ('unknown','temporary_failed','permanent_failed','dead_letter')
+             AND (?2 IS NULL OR e.attribution_id IN (SELECT id FROM conversation_attributions WHERE waba_id=?2))
            ORDER BY e.event_time DESC LIMIT 50`,
-        ).bind(since).all(),
+        ).bind(since, wabaId ?? null).all(),
         db.prepare(
           `SELECT attribution_kind,COUNT(*) AS total
            FROM conversation_attributions WHERE occurred_at>=?1
+             AND (?2 IS NULL OR waba_id=?2)
            GROUP BY attribution_kind`,
-        ).bind(since).all(),
+        ).bind(since, wabaId ?? null).all(),
         db.prepare(
           `SELECT COUNT(*) AS measured,
                   CAST(AVG(CASE WHEN e.event_time>=a.occurred_at
@@ -465,8 +473,8 @@ export function conversionsDb(db: D1Database) {
            JOIN conversation_attributions a ON a.id=e.attribution_id
            JOIN conversion_outbox o ON o.event_id=e.id
            WHERE e.event_time>=?1 AND e.lifecycle_status='active'
-             AND o.status<>'cancelled'`,
-        ).bind(since).first(),
+             AND o.status<>'cancelled' AND (?2 IS NULL OR a.waba_id=?2)`,
+        ).bind(since, wabaId ?? null).first(),
       ]);
       return {
         days,

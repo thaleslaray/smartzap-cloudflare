@@ -8,12 +8,13 @@ export function useCampaigns(
   status = "",
   folderId = "",
   tagIds: string[] = [],
+  channelId = "",
 ) {
   return useQuery({
-    queryKey: ["campaigns", q, page, status, folderId, tagIds],
+    queryKey: ["campaigns", q, page, status, folderId, tagIds, channelId],
     queryFn: () =>
       api<{ items: CampaignRow[]; total: number }>(
-        `/api/campaigns?q=${encodeURIComponent(q)}&page=${page}${status ? `&status=${encodeURIComponent(status)}` : ""}${folderId ? `&folderId=${encodeURIComponent(folderId)}` : ""}${tagIds.length ? `&tagIds=${encodeURIComponent(tagIds.join(","))}` : ""}`,
+        `/api/campaigns?q=${encodeURIComponent(q)}&page=${page}${status ? `&status=${encodeURIComponent(status)}` : ""}${folderId ? `&folderId=${encodeURIComponent(folderId)}` : ""}${tagIds.length ? `&tagIds=${encodeURIComponent(tagIds.join(","))}` : ""}${channelId ? `&channelId=${encodeURIComponent(channelId)}` : ""}`,
       ),
   });
 }
@@ -310,9 +311,10 @@ export function useCampaignSelectionIds() {
       status: string;
       folderId: string;
       tagIds: string[];
+      channelId: string;
     }) =>
       api<{ ids: string[]; total: number }>(
-        `/api/campaigns/ids?q=${encodeURIComponent(filters.q)}${filters.status ? `&status=${encodeURIComponent(filters.status)}` : ""}${filters.folderId ? `&folderId=${encodeURIComponent(filters.folderId)}` : ""}${filters.tagIds.length ? `&tagIds=${encodeURIComponent(filters.tagIds.join(","))}` : ""}`,
+        `/api/campaigns/ids?q=${encodeURIComponent(filters.q)}${filters.status ? `&status=${encodeURIComponent(filters.status)}` : ""}${filters.folderId ? `&folderId=${encodeURIComponent(filters.folderId)}` : ""}${filters.tagIds.length ? `&tagIds=${encodeURIComponent(filters.tagIds.join(","))}` : ""}${filters.channelId ? `&channelId=${encodeURIComponent(filters.channelId)}` : ""}`,
       ),
   });
 }
@@ -324,6 +326,7 @@ export function useCreateCampaign() {
       name: string;
       template_name: string;
       template_language: string;
+      channel_id: string;
       scheduled_at?: string;
       variable_mapping?: Record<
         string,

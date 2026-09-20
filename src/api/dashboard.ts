@@ -6,16 +6,19 @@ export const dashboardRoutes = new Hono<{ Bindings: Env }>()
       365,
       Math.max(1, Number(c.req.query("rangeDays")) || 30),
     );
+    const channelId = c.req.query("channelId")?.trim() || null;
+    if (channelId && channelId.length > 128)
+      return c.json({ error: "canal inválido" }, 400);
     const runs = (
       await c.env.DB.prepare(
-        `SELECT c.id AS campaign_id,c.name,c.template_name,c.total,c.sent,c.delivered,c.read,c.failed,c.status,c.created_at,
+        `SELECT c.id AS campaign_id,c.name,c.template_name,c.channel_id,c.total,c.sent,c.delivered,c.read,c.failed,c.status,c.created_at,
           MIN(b.started_at) AS started_at,COALESCE(c.completed_at,MAX(b.completed_at)) AS completed_at,
           COUNT(b.id) AS batches,COALESCE(SUM(b.accepted_count),0) AS accepted
          FROM campaigns c LEFT JOIN campaign_batches b ON b.campaign_id=c.id
-         WHERE c.created_at>=datetime('now',?1)
+         WHERE c.created_at>=datetime('now',?1) AND (?2 IS NULL OR c.channel_id=?2)
          GROUP BY c.id ORDER BY c.created_at DESC LIMIT 200`,
       )
-        .bind(`-${days} day`)
+        .bind(`-${days} day`, channelId)
         .all()
     ).results as Record<string, unknown>[];
     const throughputs = runs.map((run) => {
@@ -42,6 +45,7 @@ export const dashboardRoutes = new Hono<{ Bindings: Env }>()
       numeric.length ? numeric[Math.floor((numeric.length - 1) * p)] : null;
     return c.json({
       rangeDays: days,
+      channelId,
       totals: {
         runs: runs.length,
         throughput_mps: {
@@ -59,11 +63,16 @@ export const dashboardRoutes = new Hono<{ Bindings: Env }>()
     });
   })
   .get("/", async (c) => {
+    const channelId = c.req.query("channelId")?.trim() || null;
+    if (channelId && channelId.length > 128)
+      return c.json({ error: "canal inválido" }, 400);
     const agg = await c.env.DB.prepare(
       `SELECT COALESCE(SUM(sent),0) as sent, COALESCE(SUM(delivered),0) as delivered,
               COALESCE(SUM(read),0) as read, COALESCE(SUM(failed),0) as failed
-       FROM campaigns WHERE created_at > datetime('now', '-30 day')`,
-    ).first<{
+       FROM campaigns
+       WHERE created_at > datetime('now', '-30 day')
+         AND (?1 IS NULL OR channel_id=?1)`,
+    ).bind(channelId).first<{
       sent: number;
       delivered: number;
       read: number;
@@ -71,14 +80,18 @@ export const dashboardRoutes = new Hono<{ Bindings: Env }>()
     }>();
     const recent = (
       await c.env.DB.prepare(
-        "SELECT * FROM campaigns ORDER BY created_at DESC LIMIT 5",
-      ).all()
+        `SELECT * FROM campaigns
+         WHERE (?1 IS NULL OR channel_id=?1)
+         ORDER BY created_at DESC LIMIT 5`,
+      ).bind(channelId).all()
     ).results;
     const activeCampaigns =
       (
         await c.env.DB.prepare(
-          "SELECT COUNT(*) AS n FROM campaigns WHERE status IN('scheduled','queued','sending')",
-        ).first<{ n: number }>()
+          `SELECT COUNT(*) AS n FROM campaigns
+           WHERE status IN('scheduled','queued','sending')
+             AND (?1 IS NULL OR channel_id=?1)`,
+        ).bind(channelId).first<{ n: number }>()
       )?.n ?? 0;
     const latestFailure = await c.env.DB.prepare(
       `SELECT c.id AS campaign_id, c.name AS campaign_name, c.failed AS failed_count,
@@ -87,9 +100,10 @@ export const dashboardRoutes = new Hono<{ Bindings: Env }>()
        LEFT JOIN campaign_contacts cc
          ON cc.campaign_id = c.id AND cc.status = 'failed'
        WHERE c.created_at > datetime('now', '-30 day') AND c.failed > 0
+         AND (?1 IS NULL OR c.channel_id=?1)
        ORDER BY cc.updated_at DESC, c.created_at DESC
        LIMIT 1`,
-    ).first<{
+    ).bind(channelId).first<{
       campaign_id: string;
       campaign_name: string;
       failed_count: number;
@@ -99,10 +113,17 @@ export const dashboardRoutes = new Hono<{ Bindings: Env }>()
     }>();
     const volume = (
       await c.env.DB.prepare(
-        "SELECT substr(created_at,1,10) AS day,COALESCE(SUM(sent),0) AS sent,COALESCE(SUM(delivered),0) AS delivered FROM campaigns WHERE created_at>datetime('now','-30 day') GROUP BY substr(created_at,1,10) ORDER BY day",
-      ).all()
+        `SELECT substr(created_at,1,10) AS day,
+                COALESCE(SUM(sent),0) AS sent,
+                COALESCE(SUM(delivered),0) AS delivered
+         FROM campaigns
+         WHERE created_at>datetime('now','-30 day')
+           AND (?1 IS NULL OR channel_id=?1)
+         GROUP BY substr(created_at,1,10) ORDER BY day`,
+      ).bind(channelId).all()
     ).results;
     return c.json({
+      channelId,
       sent30d: agg!.sent,
       deliveryRate: agg!.sent ? agg!.delivered / agg!.sent : 0,
       readRate: agg!.sent ? agg!.read / agg!.sent : 0,

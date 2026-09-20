@@ -32,6 +32,7 @@ export interface InstallCanaryManifest {
     preservePreexistingResources: true;
     requireEmptyBacklogBeforeDelete: true;
   };
+  releaseFingerprintSha256: string;
   fingerprintSha256: string;
 }
 
@@ -67,12 +68,14 @@ export interface CanaryReport {
   phase: "baseline" | "provisioned" | "setup-complete" | "cleanup";
   passed: boolean;
   manifestFingerprint: string;
+  releaseFingerprint: string;
   checks: CanaryCheck[];
   failures: string[];
 }
 
 export function assertCanaryPrefix(prefix: unknown): string;
 export function buildInstallCanaryManifest(input: { prefix: string; release: CanaryRelease; generatedAt?: string }): InstallCanaryManifest;
+export function fingerprintRelease(release: CanaryRelease): string;
 export function fingerprintManifest(manifest: InstallCanaryManifest | Record<string, unknown>): string;
 export function assertManifestIntegrity(manifest: InstallCanaryManifest): InstallCanaryManifest;
 export function assessInstallCanarySnapshot(input: { phase: CanaryReport["phase"]; snapshot: CanarySnapshot; manifest: InstallCanaryManifest }): CanaryReport;
@@ -82,6 +85,7 @@ export interface InstallHomologationEntry {
   accountFingerprintSha256: string;
   plan: "free" | "paid";
   manifestFingerprint: string;
+  releaseFingerprint: string;
   physical: boolean;
   noCli: boolean;
   noGithubActions: boolean;

@@ -4,22 +4,31 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  assertSecretInputs,
   buildForkWrangler,
+  classifyDatabaseOwnership,
   classifyForkResources,
   deploymentId,
   deploymentResourceNames,
   parseD1Databases,
+  parseQueueConsumers,
   parseQueueNames,
+  queueConsumerSpecs,
+  resolveSecretInputs,
+  assertOwnedQueueConsumer,
 } from "./lib/fork-bootstrap.mjs";
-import { buildRollbackCheckpoint, parseActiveDeploymentVersion, parseTimeTravelBookmark } from "./lib/fork-release.mjs";
+import { buildRollbackCheckpoint, isMissingWorkerError, parseActiveDeploymentVersion, parseTimeTravelBookmark } from "./lib/fork-release.mjs";
 import { assertSchemaTransition, validateForkMigrationManifest } from "./lib/fork-migrations.mjs";
 import { INSTALL_GUARD_TABLE, parseWranglerRows } from "./lib/deploy-safety.mjs";
 import { assertSafeDeployArtifact } from "./lib/artifact-safety.mjs";
+import {
+  assertWranglerDeployIdentity,
+  buildWranglerChildEnvironment,
+  parseWranglerDeployOutput,
+} from "./lib/wrangler-ci-env.mjs";
 
 const root = process.cwd();
 const staging = process.argv.includes("--staging");
-const baseInstallId = assertSecretInputs(process.env);
+const baseInstallId = deploymentId(process.env.SMARTZAP_INSTALL_ID);
 const workerName = deploymentId(baseInstallId, staging);
 const names = deploymentResourceNames(workerName);
 const packageJson = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
@@ -40,7 +49,7 @@ function runWrangler(args, options = {}) {
   return execFileSync(process.platform === "win32" ? "npx.cmd" : "npx", ["wrangler", ...args], {
     cwd: root,
     encoding: "utf8",
-    env: { ...process.env, CI: "1" },
+    env: buildWranglerChildEnvironment(process.env, options.environment),
     stdio: options.visible ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
   });
 }
@@ -93,23 +102,92 @@ function queryD1(sql) {
 
 function assertOrPrepareDatabase(created) {
   const tables = queryD1("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name;").map((row) => String(row.name));
-  if (tables.length === 0) {
-    if (!created) throw new Error(`O banco ${names.database} já existia, mas não possui o ledger desta instalação. O deploy foi interrompido sem adotá-lo.`);
+  const guardOwner = tables.includes(INSTALL_GUARD_TABLE)
+    ? queryD1(`SELECT worker_name FROM ${INSTALL_GUARD_TABLE} WHERE id='singleton' LIMIT 1;`)[0]?.worker_name
+    : null;
+  const provisionerStatus = tables.includes("setup_installation")
+    ? queryD1("SELECT status FROM setup_installation WHERE id=1 LIMIT 1;")[0]?.status
+    : null;
+  const provisionerBaseline = tables.includes("smartzap_install_migrations")
+    ? queryD1("SELECT name FROM smartzap_install_migrations ORDER BY applied_at LIMIT 1;")[0]?.name
+    : null;
+  const mode = classifyDatabaseOwnership({
+    created,
+    tables,
+    workerName,
+    guardOwner,
+    provisionerStatus,
+    provisionerBaseline,
+  });
+  if (mode === "bootstrap") {
     queryD1(`CREATE TABLE ${INSTALL_GUARD_TABLE} (id TEXT PRIMARY KEY, worker_name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))); INSERT INTO ${INSTALL_GUARD_TABLE}(id, worker_name) VALUES ('singleton', '${workerName}');`);
-    return;
+    return mode;
   }
-  if (!tables.includes(INSTALL_GUARD_TABLE)) {
-    throw new Error(`O banco ${names.database} já contém dados e não possui o ledger do instalador. O deploy foi interrompido sem alterar o banco.`);
-  }
-  const owner = queryD1(`SELECT worker_name FROM ${INSTALL_GUARD_TABLE} WHERE id='singleton' LIMIT 1;`)[0]?.worker_name;
-  if (owner !== workerName) throw new Error(`O banco ${names.database} pertence a outro Worker. O deploy foi interrompido.`);
-  if (created) throw new Error("O D1 recém-criado apresentou conteúdo inesperado. O deploy foi interrompido.");
+  return mode;
+}
+
+function adoptProvisionerDatabase(mode) {
+  if (mode !== "adopt-provisioner") return;
+  const escapedWorker = workerName.replaceAll("'", "''");
+  queryD1([
+    `CREATE TABLE ${INSTALL_GUARD_TABLE} (id TEXT PRIMARY KEY, worker_name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))` ,
+    `INSERT INTO ${INSTALL_GUARD_TABLE}(id,worker_name) VALUES('singleton','${escapedWorker}')`,
+    "CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT UNIQUE,applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)",
+    "INSERT INTO d1_migrations(name) VALUES('0001_fresh_install.sql')",
+    "UPDATE smartzap_release_metadata SET schema_version='1', updated_at=datetime('now') WHERE id='current'",
+  ].join("; "));
+  console.log("Ledger do provisionador rápido adotado com checkpoint de rollback já capturado.");
 }
 
 function ensureR2AndQueues(inventory) {
   const existingQueues = new Set(listAllQueueNames());
   if (!r2BucketExists(names.media)) runWrangler(["r2", "bucket", "create", names.media], { visible: true });
   for (const queue of inventory.requiredQueues) if (!existingQueues.has(queue)) runWrangler(["queues", "create", queue], { visible: true });
+}
+
+function inspectOwnedQueueConsumers() {
+  return queueConsumerSpecs(names).map((spec) => {
+    const consumers = parseQueueConsumers(runWrangler(["queues", "consumer", "list", spec.queue, "--json"]));
+    return { spec, consumer: assertOwnedQueueConsumer(spec.queue, consumers, workerName) };
+  });
+}
+
+function detachOwnedQueueConsumers(reconciliation) {
+  for (const { spec, consumer } of reconciliation) {
+    if (!consumer) continue;
+    console.log(`Retomada idempotente: removendo temporariamente o consumidor próprio de ${spec.queue}.`);
+    runWrangler(["queues", "consumer", "worker", "remove", spec.queue, workerName], { visible: true });
+  }
+}
+
+function addQueueConsumer(spec) {
+  const args = [
+    "queues", "consumer", "worker", "add", spec.queue, workerName,
+    "--batch-size", String(spec.batchSize),
+    "--batch-timeout", String(spec.batchTimeout),
+    "--message-retries", String(spec.maxRetries),
+  ];
+  if (spec.deadLetterQueue) args.push("--dead-letter-queue", spec.deadLetterQueue);
+  runWrangler(args, { visible: true });
+}
+
+function restoreQueueConsumersAfterFailure() {
+  const failures = [];
+  for (const spec of queueConsumerSpecs(names)) {
+    try {
+      const consumers = parseQueueConsumers(runWrangler(["queues", "consumer", "list", spec.queue, "--json"]));
+      const consumer = assertOwnedQueueConsumer(spec.queue, consumers, workerName);
+      if (!consumer) {
+        console.error(`Recuperação: restaurando consumidor de ${spec.queue} após falha no deploy.`);
+        addQueueConsumer(spec);
+      }
+    } catch (error) {
+      failures.push(`${spec.queue}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(`Não foi possível restaurar todos os consumidores após a falha: ${failures.join(" | ")}`);
+  }
 }
 
 function writeMigrationSet() {
@@ -145,8 +223,15 @@ function captureRollbackCheckpoint(d1Created) {
     channel: currentRow.channel,
   };
   if (current.version === version && current.commit === commit && String(current.schemaVersion) === schemaVersion) return null;
+  let versionId;
+  try {
+    versionId = parseActiveDeploymentVersion(runWrangler(["deployments", "list", "--name", workerName, "--json"]));
+  } catch (error) {
+    if (!isMissingWorkerError(error)) throw error;
+    console.log(`Retomada segura: ${workerName} ainda não possui runtime; não há versão anterior para checkpoint.`);
+    return null;
+  }
   const bookmark = parseTimeTravelBookmark(runWrangler(["d1", "time-travel", "info", names.database, "--json"]));
-  const versionId = parseActiveDeploymentVersion(runWrangler(["deployments", "list", "--name", workerName, "--json"]));
   const checkpoint = buildRollbackCheckpoint({ workerName, databaseName: names.database, bookmark, versionId, fromRelease: current, toRelease: release });
   mkdirSync(checkpointsDirectory, { recursive: true });
   const checkpointPath = join(checkpointsDirectory, `${workerName}-${Date.now()}.json`);
@@ -184,21 +269,56 @@ function applyMigrations() {
   }
 }
 
-function deploy() {
+function deploy(secrets) {
   assertSafeDeployArtifact(resolve(root, "dist"));
-  const secretPath = join(tmpdir(), `smartzap-secrets-${crypto.randomUUID()}.json`);
+  const secretPath = secrets ? join(tmpdir(), `smartzap-secrets-${crypto.randomUUID()}.json`) : null;
+  const outputPath = join(tmpdir(), `smartzap-deploy-${crypto.randomUUID()}.json`);
   try {
-    const secretValues = Object.fromEntries(
-      ["MASTER_PASSWORD", "SMARTZAP_VAULT_KEY"].map((name) => [name, process.env[name]]),
-    );
-    writeFileSync(secretPath, JSON.stringify(secretValues), { mode: 0o600 });
-    runWrangler(["deploy", "--config", configPath, "--secrets-file", secretPath, "--keep-vars", "--message", `SmartZap ${version} (${commit.slice(0, 12)})`, "--tag", version.replace(/[^a-zA-Z0-9_-]/g, "-")], { visible: true });
+    if (secretPath) writeFileSync(secretPath, JSON.stringify(secrets), { mode: 0o600 });
+    if (process.env.WRANGLER_CI_OVERRIDE_NAME && process.env.WRANGLER_CI_OVERRIDE_NAME !== workerName) {
+      console.log(`Override de nome do Workers Builds neutralizado; alvo autorizado: ${workerName}.`);
+    }
+    const consumers = inspectOwnedQueueConsumers();
+    try {
+      detachOwnedQueueConsumers(consumers);
+      const deployArgs = ["deploy", "--name", workerName, "--config", configPath];
+      if (secretPath) deployArgs.push("--secrets-file", secretPath);
+      deployArgs.push("--keep-vars", "--message", `SmartZap ${version} (${commit.slice(0, 12)})`, "--tag", version.replace(/[^a-zA-Z0-9_-]/g, "-"));
+      runWrangler(deployArgs, {
+        visible: true,
+        environment: { WRANGLER_OUTPUT_FILE_PATH: outputPath },
+      });
+    } catch (error) {
+      restoreQueueConsumersAfterFailure();
+      throw error;
+    }
+    const deployed = assertWranglerDeployIdentity(parseWranglerDeployOutput(readFileSync(outputPath, "utf8")), workerName);
+    console.log(`Identidade do deploy confirmada: ${deployed.worker_name} @ ${deployed.version_id}.`);
   } finally {
-    rmSync(secretPath, { force: true });
+    if (secretPath) rmSync(secretPath, { force: true });
+    rmSync(outputPath, { force: true });
   }
 }
 
-function confirmScheduledTrigger() {
+async function confirmScheduledTrigger() {
+  let accountId = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID;
+  if (!accountId) {
+    const identity = JSON.parse(runWrangler(["whoami", "--json"]));
+    if (identity.accounts?.length === 1) accountId = identity.accounts[0].id;
+  }
+  if (!accountId) throw new Error("Informe CLOUDFLARE_ACCOUNT_ID para confirmar o agendamento na conta correta.");
+  const auth = JSON.parse(runWrangler(["auth", "token", "--json"]));
+  const headers = auth.type === "api_key"
+    ? { "X-Auth-Key": auth.key, "X-Auth-Email": auth.email }
+    : { Authorization: `Bearer ${auth.token}` };
+  const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(workerName)}/schedules`, {
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  });
+  const payload = await response.json();
+  if (!response.ok || payload.success !== true || !payload.result?.schedules?.some((schedule) => schedule.cron === "*/15 * * * *")) {
+    throw new Error("Agendamento não confirmado na Cloudflare. Confira Cron Triggers do Worker: */15 * * * *. Execute novamente a instalação após corrigir; os recursos existentes foram preservados.");
+  }
   queryD1(
     "INSERT INTO setup_checks(id,status,detail,checked_at) VALUES('cron_config','passed','trigger agendado confirmado após o deploy',datetime('now')) ON CONFLICT(id) DO UPDATE SET status='passed',detail=excluded.detail,checked_at=excluded.checked_at;",
   );
@@ -206,17 +326,19 @@ function confirmScheduledTrigger() {
 
 try {
   const existingDatabase = parseD1Databases(runWrangler(["d1", "list", "--json"])).find((database) => database.name === names.database);
+  const secretInputs = resolveSecretInputs(process.env, Boolean(existingDatabase));
   const inventory = inspectResourceNames(existingDatabase);
   const d1 = ensureD1();
   const template = readFileSync(resolve(root, "wrangler.jsonc"), "utf8");
   writeMigrationSet();
   writeFileSync(configPath, buildForkWrangler(template, { workerName, databaseId: d1.id, migrationsDir: `.smartzap/migrations/${workerName}`, release }));
-  assertOrPrepareDatabase(d1.created);
+  const databaseMode = assertOrPrepareDatabase(d1.created);
   ensureR2AndQueues(inventory);
   captureRollbackCheckpoint(d1.created);
+  adoptProvisionerDatabase(databaseMode);
   applyMigrations();
-  deploy();
-  confirmScheduledTrigger();
+  deploy(secretInputs.secrets);
+  await confirmScheduledTrigger();
   console.log(`SmartZap ${version} publicado como ${workerName}. Abra a URL do Worker e conclua /setup.`);
 } catch (error) {
   console.error(`Instalação interrompida com segurança: ${error instanceof Error ? error.message : String(error)}`);

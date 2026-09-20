@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   countryFromE164,
+  billingMonthBounds,
   estimateCampaignCost,
   normalizePricingCategory,
   parseMetaRateCardCsv,
@@ -24,6 +25,15 @@ const card = (overrides: Partial<PricingRateCard> = {}): PricingRateCard => ({
 });
 
 describe("Pricing V2", () => {
+  it("calcula o mes civil no fuso da WABA", () => {
+    expect(billingMonthBounds(
+      new Date("2026-10-15T12:00:00Z"), "America/Sao_Paulo",
+    )).toEqual({
+      startTimestamp: Date.parse("2026-10-01T03:00:00Z") / 1_000,
+      endTimestamp: Date.parse("2026-11-01T03:00:00Z") / 1_000,
+      month: "2026-10",
+    });
+  });
   it("deriva país e mercado pelo E.164", () => {
     expect(countryFromE164("+5511999999999")).toEqual({ countryIso: "BR", market: "Brazil" });
     expect(countryFromE164("telefone-inválido")).toBeNull();
@@ -105,6 +115,18 @@ describe("Pricing V2", () => {
     }
   });
 
+  it("cobra toda mensagem service entregue a partir de 01/10/2026", () => {
+    const rateCards = [card({
+      category: "SERVICE", effectiveFrom: "2026-10-01", unitPrice: 0.0068,
+    })];
+    const result = estimateCampaignCost({
+      category: "SERVICE", phones: ["+5511999999999", "+5521999999999"],
+      rateCards, at: "2026-10-01", serviceWindowOpen: true,
+    });
+    expect(result).toMatchObject({ state: "estimated", amount: 0.0136 });
+    expect(result.breakdown[0]).toMatchObject({ recipients: 2 });
+  });
+
   it("mantém a janela gratuita de 72 horas após 01/10/2026", () => {
     const result = estimateCampaignCost({
       category: "SERVICE",
@@ -145,6 +167,22 @@ describe("Pricing V2", () => {
     });
     expect(result.amount).toBe(0.03);
     expect(result.confidence).toBe("high");
+  });
+
+  it("não declara tier exato sem inventário completo do portfolio", () => {
+    const result = estimateCampaignCost({
+      category: "UTILITY",
+      phones: ["+5511999999999"],
+      rateCards: [
+        card({ category: "UTILITY", unitPrice: 0.035, tierFrom: 0, tierTo: 999 }),
+        card({ category: "UTILITY", unitPrice: 0.03, tierFrom: 1000 }),
+      ],
+      monthlyVolumeByMarket: { Brazil: 1_500 },
+      monthlyVolumeComplete: false,
+    });
+    expect(result.amount).toBe(0.03);
+    expect(result.confidence).toBe("low");
+    expect(result.assumptions.join(" ")).toContain("inventário completo");
   });
 
   it("marca confiança baixa quando tier ainda não foi confirmado", () => {

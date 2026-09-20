@@ -1,5 +1,5 @@
 -- SmartZap fresh-install baseline. Generated; do not edit by hand.
--- Source: migrations/0001 through migrations/0051.
+-- Source: migrations/0001_init through migrations/0084_whatsapp_account_token_expiration.
 PRAGMA foreign_keys = ON;
 CREATE TABLE ai_agent_documents (
   agent_id TEXT NOT NULL REFERENCES ai_agents(id) ON DELETE CASCADE,
@@ -39,6 +39,76 @@ CREATE TABLE ai_drafts (
   reviewed_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE ai_model_capability_homologations (
+  id TEXT PRIMARY KEY,
+  model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  capability TEXT NOT NULL CHECK (capability IN (
+    'TEXT_BASIC', 'GROUNDING', 'JSON_STRICT', 'TOOLS', 'REASONING', 'STREAMING'
+  )),
+  status TEXT NOT NULL CHECK (status IN ('passed', 'failed')),
+  scenarios INTEGER NOT NULL CHECK (scenarios > 0),
+  attempts_per_scenario INTEGER NOT NULL CHECK (attempts_per_scenario > 0),
+  passed_runs INTEGER NOT NULL CHECK (passed_runs >= 0),
+  failed_runs INTEGER NOT NULL CHECK (failed_runs >= 0),
+  contract_fingerprint TEXT NOT NULL,
+  corpus_fingerprint TEXT NOT NULL,
+  prompt_fingerprint TEXT NOT NULL,
+  evidence_fingerprint TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE ai_model_catalog (
+  model_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL CHECK (provider IN ('workers_ai', 'openai', 'google', 'anthropic')),
+  model_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('candidate', 'available', 'rejected', 'deprecated', 'unavailable')),
+  capabilities_json TEXT NOT NULL,
+  contract_version TEXT NOT NULL,
+  last_homologated_at TEXT,
+  contract_fingerprint TEXT,
+  corpus_fingerprint TEXT,
+  prompt_fingerprint TEXT,
+  rejection_reason TEXT,
+  discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')), catalog_source TEXT NOT NULL DEFAULT 'release_manifest', cost_tier TEXT NOT NULL DEFAULT 'unknown', input_price_per_million_usd REAL, output_price_per_million_usd REAL, lifecycle_checked_at TEXT, planned_deprecation_at TEXT, last_seen_at TEXT, missing_observations INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(provider, model_id)
+);
+CREATE TABLE ai_model_homologations (
+  id TEXT PRIMARY KEY,
+  model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  status TEXT NOT NULL CHECK (status IN ('passed', 'failed')),
+  scenarios INTEGER NOT NULL CHECK (scenarios > 0),
+  attempts_per_scenario INTEGER NOT NULL CHECK (attempts_per_scenario > 0),
+  passed_runs INTEGER NOT NULL CHECK (passed_runs >= 0),
+  failed_runs INTEGER NOT NULL CHECK (failed_runs >= 0),
+  contract_fingerprint TEXT NOT NULL,
+  corpus_fingerprint TEXT NOT NULL,
+  prompt_fingerprint TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE ai_model_lifecycle_events (
+  id TEXT PRIMARY KEY,
+  model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  from_status TEXT,
+  to_status TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  source TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE "ai_model_selection" (
+  scope TEXT PRIMARY KEY CHECK (scope = 'global'),
+  primary_model_key TEXT NOT NULL REFERENCES ai_model_catalog(model_key),
+  fallback_model_key TEXT REFERENCES ai_model_catalog(model_key),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  reasoning_effort TEXT NOT NULL DEFAULT 'low'
+    CHECK (reasoning_effort IN ('low', 'medium', 'high')),
+  execution_backend TEXT NOT NULL DEFAULT 'codex_hub'
+    CHECK (execution_backend IN ('codex_hub', 'openai_byok')),
+  CHECK (fallback_model_key IS NULL OR fallback_model_key <> primary_model_key)
 );
 CREATE TABLE ai_runs (
   id TEXT PRIMARY KEY,
@@ -165,7 +235,7 @@ CREATE TABLE campaigns (
   audience_snapshot_hash IS NULL OR length(audience_snapshot_hash) = 64
 ), estimated_cost_brl REAL CHECK (
   estimated_cost_brl IS NULL OR estimated_cost_brl >= 0
-), cancelled_at TEXT);
+), cancelled_at TEXT, channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL);
 CREATE TABLE consent_events (
   id TEXT PRIMARY KEY,
   source TEXT NOT NULL CHECK (source IN ('import','manual')),
@@ -237,7 +307,7 @@ CREATE TABLE conversation_attributions (
   source_type TEXT CHECK (source_type IS NULL OR length(source_type) <= 64),
   source_url TEXT CHECK (source_url IS NULL OR length(source_url) <= 2048),
   occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0),
-  captured_at TEXT NOT NULL DEFAULT (datetime('now')),
+  captured_at TEXT NOT NULL DEFAULT (datetime('now')), channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL,
   UNIQUE (waba_id, source_message_id)
 );
 CREATE TABLE conversation_draft_sends (
@@ -261,7 +331,7 @@ CREATE TABLE conversation_draft_sends (
   failed_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
+, channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL);
 CREATE TABLE conversation_labels (
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   label_id TEXT NOT NULL REFERENCES inbox_labels(id) ON DELETE CASCADE,
@@ -288,29 +358,33 @@ CREATE TABLE conversation_messages (
   meta_timestamp INTEGER NOT NULL CHECK (meta_timestamp >= 0),
   read_at TEXT,
   received_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
+, channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL, edited_at INTEGER CHECK (edited_at IS NULL OR edited_at >= 0), revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= 0), last_mutation_at INTEGER CHECK (last_mutation_at IS NULL OR last_mutation_at >= 0));
 CREATE TABLE conversation_notes (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 4096),
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE TABLE conversations (
+CREATE TABLE "conversations" (
   id TEXT PRIMARY KEY,
-  contact_id TEXT NOT NULL UNIQUE REFERENCES contacts(id) ON DELETE CASCADE,
-  wa_id TEXT NOT NULL UNIQUE,
+  contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+  wa_id TEXT NOT NULL,
   last_message_at INTEGER,
   last_message_preview TEXT CHECK (last_message_preview IS NULL OR length(last_message_preview) <= 240),
   unread_count INTEGER NOT NULL DEFAULT 0 CHECK (unread_count >= 0),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-, ai_enabled INTEGER NOT NULL DEFAULT 0
-  CHECK (ai_enabled IN (0, 1)), status TEXT NOT NULL DEFAULT 'open'
-  CHECK (status IN ('open', 'closed')), mode TEXT NOT NULL DEFAULT 'human'
-  CHECK (mode IN ('human', 'bot')), priority TEXT NOT NULL DEFAULT 'normal'
-  CHECK (priority IN ('low', 'normal', 'high', 'urgent')), automation_paused_until INTEGER, handoff_reason TEXT CHECK (
-  handoff_reason IS NULL OR length(handoff_reason) <= 500
-), handoff_at TEXT, human_mode_expires_at INTEGER, ai_agent_id TEXT REFERENCES ai_agents(id) ON DELETE SET NULL);
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  ai_enabled INTEGER NOT NULL DEFAULT 0 CHECK (ai_enabled IN (0, 1)),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+  mode TEXT NOT NULL DEFAULT 'human' CHECK (mode IN ('human', 'bot')),
+  priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
+  automation_paused_until INTEGER,
+  handoff_reason TEXT CHECK (handoff_reason IS NULL OR length(handoff_reason) <= 500),
+  handoff_at TEXT,
+  human_mode_expires_at INTEGER,
+  ai_agent_id TEXT REFERENCES ai_agents(id) ON DELETE SET NULL,
+  channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL
+);
 CREATE TABLE conversion_ad_insights (
   run_id TEXT NOT NULL REFERENCES conversion_reconciliation_runs(id) ON DELETE CASCADE,
   ad_account_id TEXT NOT NULL,
@@ -432,7 +506,7 @@ CREATE TABLE conversion_reconciliation_runs (
   error_detail TEXT,
   started_at TEXT NOT NULL DEFAULT (datetime('now')),
   completed_at TEXT
-);
+, account_id TEXT REFERENCES whatsapp_accounts(id) ON DELETE SET NULL);
 CREATE TABLE custom_field_defs (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
@@ -498,7 +572,7 @@ CREATE TABLE flows (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , meta_preview_url TEXT, meta_validation_errors_json TEXT, meta_last_checked_at TEXT, meta_published_at TEXT, mapping_json TEXT NOT NULL DEFAULT '{}'
-  CHECK (json_valid(mapping_json)), meta_status TEXT, meta_health_json TEXT, meta_endpoint_uri TEXT, meta_data_api_version TEXT, meta_application_id TEXT, local_revision INTEGER NOT NULL DEFAULT 1, synced_revision INTEGER NOT NULL DEFAULT 0, published_meta_id TEXT, published_revision INTEGER NOT NULL DEFAULT 0, publish_claim_token TEXT, publish_claimed_at TEXT);
+  CHECK (json_valid(mapping_json)), meta_status TEXT, meta_health_json TEXT, meta_endpoint_uri TEXT, meta_data_api_version TEXT, meta_application_id TEXT, local_revision INTEGER NOT NULL DEFAULT 1, synced_revision INTEGER NOT NULL DEFAULT 0, published_meta_id TEXT, published_revision INTEGER NOT NULL DEFAULT 0, publish_claim_token TEXT, publish_claimed_at TEXT, channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL);
 CREATE TABLE inbox_labels (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE CHECK (length(name) BETWEEN 1 AND 80),
@@ -515,7 +589,7 @@ CREATE TABLE "knowledge_documents" (
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','indexing','ready','failed','deleted')),
   error_code TEXT CHECK (error_code IS NULL OR length(error_code) <= 64), created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')), deleted_at TEXT
-);
+, ai_search_instance_id TEXT, ai_search_embedding_model TEXT);
 CREATE TABLE lead_form_submissions (
   id TEXT PRIMARY KEY,
   form_id TEXT NOT NULL REFERENCES lead_forms(id) ON DELETE CASCADE,
@@ -583,7 +657,7 @@ CREATE TABLE pricing_analytics_points (
   cost REAL,
   currency TEXT,
   raw_json TEXT NOT NULL DEFAULT '{}',
-  fetched_at TEXT NOT NULL DEFAULT (datetime('now')), point_key TEXT,
+  fetched_at TEXT NOT NULL DEFAULT (datetime('now')), point_key TEXT, channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL,
   UNIQUE(waba_id, period_start, period_end, granularity, country, pricing_category, pricing_type, tier, phone_number_id)
 );
 CREATE TABLE pricing_rate_card_imports (
@@ -682,7 +756,7 @@ CREATE TABLE status_events (
   raw TEXT,
   received_at TEXT NOT NULL DEFAULT (datetime('now'))
 , event_kind TEXT, event_key TEXT, waba_id TEXT, phone_number_id TEXT, error_code TEXT, error_detail TEXT, fbtrace_id TEXT, apply_state TEXT NOT NULL DEFAULT 'pending'
-  CHECK (apply_state IN ('pending', 'applied', 'ignored')), apply_attempts INTEGER NOT NULL DEFAULT 0, last_apply_error TEXT, applied_at TEXT, campaign_id TEXT, campaign_contact_id TEXT, pricing_model TEXT, pricing_type TEXT, pricing_category TEXT, pricing_billable INTEGER);
+  CHECK (apply_state IN ('pending', 'applied', 'ignored')), apply_attempts INTEGER NOT NULL DEFAULT 0, last_apply_error TEXT, applied_at TEXT, campaign_id TEXT, campaign_contact_id TEXT, pricing_model TEXT, pricing_type TEXT, pricing_category TEXT, pricing_billable INTEGER, channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL, provider_timestamp INTEGER);
 CREATE TABLE suppressions (
   phone TEXT PRIMARY KEY,
   reason TEXT,
@@ -692,16 +766,18 @@ CREATE TABLE tags (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE
 );
-CREATE TABLE template_drafts (
+CREATE TABLE "template_drafts" (
   id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
+  channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
   language TEXT NOT NULL DEFAULT 'pt_BR',
   category TEXT NOT NULL CHECK (category IN ('MARKETING','UTILITY','AUTHENTICATION')),
   components TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','SUBMITTING','FAILED')),
   error_detail TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(channel_id,name)
 );
 CREATE TABLE template_project_items (
   id TEXT PRIMARY KEY,
@@ -733,8 +809,9 @@ CREATE TABLE template_projects (
   approved_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-, prompt TEXT, status TEXT NOT NULL DEFAULT 'draft', source TEXT NOT NULL DEFAULT 'manual');
+, prompt TEXT, status TEXT NOT NULL DEFAULT 'draft', source TEXT NOT NULL DEFAULT 'manual', channel_id TEXT REFERENCES whatsapp_channels(id) ON DELETE SET NULL);
 CREATE TABLE "templates" (
+  account_id TEXT NOT NULL DEFAULT '',
   name TEXT NOT NULL,
   language TEXT NOT NULL,
   meta_id TEXT,
@@ -743,8 +820,16 @@ CREATE TABLE "templates" (
   components TEXT,
   synced_at TEXT NOT NULL DEFAULT (datetime('now')),
   quality_score TEXT,
-  quality_updated_at TEXT, status_reason TEXT, status_detail TEXT, status_recommendation TEXT, status_event_at INTEGER, quality_event_at INTEGER, pending_category TEXT, category_update_at INTEGER, category_event_at INTEGER,
-  PRIMARY KEY (name, language)
+  quality_updated_at TEXT,
+  status_reason TEXT,
+  status_detail TEXT,
+  status_recommendation TEXT,
+  status_event_at INTEGER,
+  quality_event_at INTEGER,
+  pending_category TEXT,
+  category_update_at INTEGER,
+  category_event_at INTEGER,
+  PRIMARY KEY (account_id, name, language)
 );
 CREATE TABLE vault_control (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -752,6 +837,77 @@ CREATE TABLE vault_control (
   active_key_version INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , rotation_id TEXT);
+CREATE TABLE whatsapp_account_capi (
+  account_id TEXT PRIMARY KEY REFERENCES whatsapp_accounts(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
+  dataset_id TEXT,
+  dataset_verified_at TEXT,
+  marketing_access_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (marketing_access_confirmed IN (0,1)),
+  operating_mode TEXT CHECK (operating_mode IS NULL OR operating_mode IN ('direct','partner')),
+  own_business_data_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (own_business_data_confirmed IN (0,1)),
+  manage_events_advanced_access_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (manage_events_advanced_access_confirmed IN (0,1)),
+  canary_event_id TEXT,
+  canary_accepted_at TEXT,
+  canary_dataset_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+, ad_account_id TEXT);
+CREATE TABLE whatsapp_accounts (
+  id TEXT PRIMARY KEY,
+  waba_id TEXT NOT NULL UNIQUE,
+  display_name TEXT,
+  business_portfolio_id TEXT,
+  credential_vault_name TEXT NOT NULL DEFAULT 'meta_credentials',
+  authorization_status TEXT NOT NULL DEFAULT 'active'
+    CHECK (authorization_status IN ('pending','active','expired','revoked','error')),
+  billing_status TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (billing_status IN ('unknown','active','restricted','past_due')),
+  subscription_status TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (subscription_status IN ('unknown','subscribed','unsubscribed','error')),
+  validated_at TEXT,
+  disconnected_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+, billing_timezone TEXT, token_expires_at TEXT);
+CREATE TABLE whatsapp_channel_contacts (
+  channel_id TEXT NOT NULL REFERENCES whatsapp_channels(id) ON DELETE CASCADE,
+  contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+  state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','removed')),
+  source_updated_at TEXT NOT NULL,
+  display_name TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (channel_id, contact_id)
+);
+CREATE TABLE whatsapp_channels (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES whatsapp_accounts(id) ON DELETE RESTRICT,
+  phone_number_id TEXT NOT NULL UNIQUE,
+  display_phone_number TEXT,
+  display_name TEXT,
+  connection_mode TEXT NOT NULL DEFAULT 'cloud_api_exclusive'
+    CHECK (connection_mode IN ('cloud_api_exclusive','coexistence')),
+  is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0,1)),
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('pending','active','paused','disconnected','offboarded','error')),
+  quality_rating TEXT,
+  messaging_limit TEXT,
+  throughput INTEGER,
+  callback_url TEXT,
+  callback_verified_at TEXT,
+  subscription_status TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (subscription_status IN ('unknown','subscribed','unsubscribed','error')),
+  history_sync_status TEXT NOT NULL DEFAULT 'not_applicable'
+    CHECK (history_sync_status IN ('not_applicable','pending','syncing','complete','failed')),
+  contact_sync_status TEXT NOT NULL DEFAULT 'not_applicable'
+    CHECK (contact_sync_status IN ('not_applicable','pending','syncing','complete','failed')),
+  offboarded_at TEXT,
+  reconnected_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE workflow_executions (
   id TEXT PRIMARY KEY,
   workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
@@ -795,9 +951,17 @@ CREATE TABLE workflows (
  id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN('draft','published','archived')),nodes_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(nodes_json)),edges_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(edges_json)),version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL DEFAULT(datetime('now')),updated_at TEXT NOT NULL DEFAULT(datetime('now')),published_at TEXT
 );
 CREATE UNIQUE INDEX idx_ai_agents_default ON ai_agents(is_default) WHERE is_default=1;
+CREATE INDEX idx_ai_capability_homologations_model
+ON ai_model_capability_homologations(model_key, capability, completed_at DESC);
 CREATE INDEX idx_ai_drafts_conversation
 ON ai_drafts(conversation_id, created_at DESC, id DESC);
 CREATE INDEX idx_ai_drafts_created ON ai_drafts(created_at);
+CREATE INDEX idx_ai_model_catalog_status
+ON ai_model_catalog(status, provider, display_name);
+CREATE INDEX idx_ai_model_homologations_model
+ON ai_model_homologations(model_key, completed_at DESC);
+CREATE INDEX idx_ai_model_lifecycle_events_model
+ON ai_model_lifecycle_events(model_key, observed_at DESC);
 CREATE INDEX idx_ai_runs_conversation ON ai_runs(conversation_id, created_at DESC);
 CREATE INDEX idx_attendant_tokens_active
   ON attendant_tokens(is_active, created_at DESC);
@@ -811,6 +975,7 @@ CREATE INDEX idx_campaign_tag_assignments_tag
 ON campaign_tag_assignments(tag_id, campaign_id);
 CREATE INDEX idx_campaign_trace_timeline
 ON campaign_trace_events(campaign_id, created_at DESC, id DESC);
+CREATE INDEX idx_campaigns_channel ON campaigns(channel_id,created_at DESC);
 CREATE INDEX idx_campaigns_folder_created
 ON campaigns(folder_id, created_at DESC);
 CREATE INDEX idx_campaigns_scheduled
@@ -835,29 +1000,42 @@ CREATE UNIQUE INDEX idx_contacts_user_id
 ON contacts(user_id) WHERE user_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_contacts_wa_id_unique
 ON contacts(wa_id) WHERE wa_id IS NOT NULL;
+CREATE INDEX idx_conversation_attributions_channel ON conversation_attributions(channel_id,occurred_at DESC);
 CREATE UNIQUE INDEX idx_conversation_attributions_click
 ON conversation_attributions(waba_id, ctwa_clid)
 WHERE ctwa_clid IS NOT NULL;
 CREATE INDEX idx_conversation_attributions_timeline
 ON conversation_attributions(conversation_id, occurred_at DESC, id DESC);
+CREATE INDEX idx_conversation_draft_sends_channel ON conversation_draft_sends(channel_id,created_at DESC);
 CREATE INDEX idx_conversation_draft_sends_conversation
 ON conversation_draft_sends(conversation_id, created_at DESC);
 CREATE INDEX idx_conversation_draft_sends_status
 ON conversation_draft_sends(status, updated_at);
 CREATE INDEX idx_conversation_labels_label ON conversation_labels(label_id, conversation_id);
 CREATE INDEX idx_conversation_media_conversation ON conversation_media(conversation_id, created_at DESC);
+CREATE INDEX idx_conversation_messages_channel ON conversation_messages(channel_id,meta_timestamp DESC);
 CREATE INDEX idx_conversation_messages_timeline
 ON conversation_messages(conversation_id, meta_timestamp DESC, id DESC);
 CREATE INDEX idx_conversation_notes_timeline
 ON conversation_notes(conversation_id, created_at DESC, id DESC);
-CREATE INDEX idx_conversations_agent ON conversations(ai_agent_id,status,mode,last_message_at DESC);
+CREATE INDEX idx_conversations_agent
+ON conversations(ai_agent_id,status,mode,last_message_at DESC);
+CREATE INDEX idx_conversations_channel
+ON conversations(channel_id,updated_at DESC);
+CREATE UNIQUE INDEX idx_conversations_contact_channel
+ON conversations(contact_id,channel_id) WHERE channel_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_conversations_contact_legacy
+ON conversations(contact_id) WHERE channel_id IS NULL;
 CREATE INDEX idx_conversations_human_mode_expiration
-  ON conversations(human_mode_expires_at)
-  WHERE human_mode_expires_at IS NOT NULL;
+ON conversations(mode,human_mode_expires_at);
 CREATE INDEX idx_conversations_operations
-ON conversations(status, mode, priority, last_message_at DESC);
+ON conversations(status,mode,priority,last_message_at DESC);
 CREATE INDEX idx_conversations_recent
-ON conversations(last_message_at DESC, id DESC);
+ON conversations(last_message_at DESC);
+CREATE UNIQUE INDEX idx_conversations_wa_channel
+ON conversations(wa_id,channel_id) WHERE channel_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_conversations_wa_legacy
+ON conversations(wa_id) WHERE channel_id IS NULL;
 CREATE INDEX idx_conversion_ad_insights_campaign
 ON conversion_ad_insights(campaign_id, day DESC);
 CREATE INDEX idx_conversion_ad_insights_period
@@ -874,6 +1052,8 @@ CREATE INDEX idx_conversion_events_timeline
 ON conversion_events(event_time DESC, id DESC);
 CREATE INDEX idx_conversion_outbox_due
 ON conversion_outbox(status, next_attempt_at, lease_expires_at);
+CREATE INDEX idx_conversion_reconciliation_runs_account
+ON conversion_reconciliation_runs(account_id,started_at DESC,id DESC);
 CREATE INDEX idx_conversion_reconciliation_runs_latest
 ON conversion_reconciliation_runs(started_at DESC, id DESC);
 CREATE INDEX idx_flow_endpoint_actions_status
@@ -888,10 +1068,13 @@ CREATE INDEX idx_flow_submissions_created ON flow_submissions(created_at DESC,id
 CREATE INDEX idx_flow_submissions_flow ON flow_submissions(flow_local_id,created_at DESC);
 CREATE INDEX idx_flow_submissions_token ON flow_submissions(flow_token);
 CREATE INDEX idx_flow_updated ON flows(updated_at DESC,id);
+CREATE INDEX idx_flows_channel ON flows(channel_id,updated_at DESC,id);
 CREATE INDEX idx_flows_publish_claim
 ON flows(publish_claimed_at)
 WHERE publish_claim_token IS NOT NULL;
 CREATE INDEX idx_form_submission ON lead_form_submissions(form_id,created_at DESC,id);
+CREATE INDEX idx_knowledge_documents_index_provenance
+  ON knowledge_documents(status, ai_search_instance_id, ai_search_embedding_model);
 CREATE INDEX idx_knowledge_documents_status ON knowledge_documents(status, created_at DESC);
 CREATE UNIQUE INDEX idx_pilot_runs_one_active
 ON pilot_runs(status) WHERE status = 'active';
@@ -899,6 +1082,7 @@ CREATE INDEX idx_pilot_send_ledger_created_at
 ON pilot_send_ledger(created_at);
 CREATE INDEX idx_pilot_send_ledger_run
 ON pilot_send_ledger(pilot_run_id, created_at);
+CREATE INDEX idx_pricing_analytics_channel ON pricing_analytics_points(channel_id,period_start,period_end);
 CREATE INDEX idx_pricing_analytics_period
 ON pricing_analytics_points(waba_id, period_start, period_end);
 CREATE UNIQUE INDEX idx_pricing_analytics_point_key
@@ -911,19 +1095,32 @@ CREATE UNIQUE INDEX idx_se_event_key_unique
 ON status_events(event_key) WHERE event_key IS NOT NULL;
 CREATE INDEX idx_se_message_id ON status_events(message_id);
 CREATE INDEX idx_sessions_expires_at ON sessions(expires_at);
+CREATE INDEX idx_status_events_channel ON status_events(channel_id,received_at DESC);
 CREATE INDEX idx_status_events_pending_application
 ON status_events(received_at, id)
 WHERE apply_state = 'pending' AND event_kind = 'message_status';
+CREATE INDEX idx_status_events_service_pricing
+ON status_events(channel_id,provider_timestamp,message_id)
+WHERE event_kind='message_status' AND status IN ('delivered','read');
 CREATE INDEX idx_tags_name ON tags(name);
+CREATE INDEX idx_template_drafts_channel ON template_drafts(channel_id,updated_at DESC, id);
 CREATE INDEX idx_template_drafts_updated ON template_drafts(updated_at DESC, id);
 CREATE INDEX idx_template_project_items_project ON template_project_items(project_id,created_at,id);
 CREATE INDEX idx_template_project_items_status ON template_project_items(project_id,meta_status,status);
+CREATE INDEX idx_template_projects_channel
+ON template_projects(channel_id,updated_at DESC,id);
 CREATE INDEX idx_template_projects_updated ON template_projects(updated_at DESC,id);
 CREATE UNIQUE INDEX idx_templates_meta_id
-ON templates(meta_id) WHERE meta_id IS NOT NULL;
-CREATE INDEX idx_templates_status ON templates(status);
+ON templates(account_id,meta_id) WHERE meta_id IS NOT NULL;
+CREATE INDEX idx_templates_status ON templates(account_id,status);
 CREATE INDEX idx_vault_control_rotation
 ON vault_control(status, updated_at);
+CREATE INDEX idx_whatsapp_channel_contacts_contact
+ON whatsapp_channel_contacts(contact_id, state);
+CREATE INDEX idx_whatsapp_channels_account
+ON whatsapp_channels(account_id, status);
+CREATE UNIQUE INDEX idx_whatsapp_channels_single_default
+ON whatsapp_channels(is_default) WHERE is_default = 1;
 CREATE INDEX idx_workflow_executions_flow ON workflow_executions(workflow_id,created_at DESC,id);
 CREATE INDEX idx_workflow_step_runs_status
   ON workflow_step_runs(execution_id,status);
@@ -936,3 +1133,67 @@ INSERT INTO ai_agents(id,name,description,instructions,active,is_default)
        'Atenda com objetividade, use apenas a base de conhecimento e encaminhe para uma pessoa quando faltar informação.',1,1);
 INSERT INTO vault_control(id,status,active_key_version) VALUES(1,'idle',1);
 INSERT INTO setup_installation(id,status,last_step,revision) VALUES(1,'configuring','infrastructure',1);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('anthropic:anthropic/claude-sonnet-4.5','anthropic','anthropic/claude-sonnet-4.5','Claude Sonnet 4.5 — Anthropic','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('anthropic:anthropic/claude-sonnet-5','anthropic','anthropic/claude-sonnet-5','Claude Sonnet 5 — Anthropic','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('google:google/gemini-3-flash','google','google/gemini-3-flash','Gemini 3 Flash — Google','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('google:google/gemini-3.6-flash','google','google/gemini-3.6-flash','Gemini 3.6 Flash — Google','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','release_manifest','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.5','openai','openai/gpt-5.5','GPT-5.5 — OpenAI','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'substituido por uma versao mais recente no manifesto do SmartZap','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.6-luna','openai','openai/gpt-5.6-luna','GPT-5.6 Luna — OpenAI','candidate','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'reteste obrigatório após isolamento do transporte Codex Hub','release_manifest','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.6-sol','openai','openai/gpt-5.6-sol','GPT-5.6 Sol — OpenAI','candidate','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'reteste obrigatório após isolamento do transporte Codex Hub','release_manifest','high',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('openai:openai/gpt-5.6-terra','openai','openai/gpt-5.6-terra','GPT-5.6 Terra — OpenAI','candidate','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'reteste obrigatório após isolamento do transporte Codex Hub','release_manifest','medium',NULL,NULL,NULL,0);
+INSERT INTO ai_model_catalog (
+      model_key,provider,model_id,display_name,status,capabilities_json,
+      contract_version,last_homologated_at,contract_fingerprint,corpus_fingerprint,
+      prompt_fingerprint,rejection_reason,catalog_source,cost_tier,
+      input_price_per_million_usd,output_price_per_million_usd,
+      planned_deprecation_at,missing_observations
+    ) VALUES ('workers_ai:@cf/openai/gpt-oss-20b','workers_ai','@cf/openai/gpt-oss-20b','GPT OSS 20B — Workers AI','unavailable','["TEXT_BASIC","GROUNDING"]','smartzap-ai-contract/v1',NULL,NULL,NULL,NULL,'provider removido da arquitetura OpenAI BYOK','workers_ai_api','low',NULL,NULL,NULL,0);
+INSERT INTO ai_model_selection(scope,primary_model_key,fallback_model_key) VALUES ('global','openai:openai/gpt-5.6-sol',NULL);

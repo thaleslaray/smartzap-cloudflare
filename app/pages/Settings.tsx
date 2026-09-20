@@ -9,9 +9,6 @@ import {
   ChevronRight,
   Database,
   ExternalLink,
-  HelpCircle,
-  Eye,
-  EyeOff,
   MessageCircle,
   RefreshCw,
   Send,
@@ -37,15 +34,12 @@ import {
   Card,
   PageError,
   PageHeader,
+  btnSecondary,
   inputClass,
 } from "../components/ui";
+import { WhatsAppChannelsPanel } from "../components/WhatsAppChannelsPanel";
 
 type SettingsResponse = {
-  whatsapp_token: { configured: boolean };
-  meta_app_id: string | null;
-  meta_app_secret: { configured: boolean };
-  whatsapp_phone_id: string | null;
-  whatsapp_waba_id: string | null;
   throttle_mps: string | null;
   throttle_mode: "automatic" | "maximum" | "manual";
 };
@@ -189,7 +183,7 @@ function InfraCard({
             aria-valuenow={progress.value}
           >
             <div
-              className={`h-full min-w-1 rounded-full transition-[width] duration-300 ${usageTone(percent)}`}
+              className={`h-full min-w-1 rounded-full transition-[width] duration-200 ${usageTone(percent)}`}
               style={{ width: `${Math.max(percent, 1)}%` }}
             />
           </div>
@@ -242,8 +236,6 @@ export default function SettingsPage() {
   const [form, setForm] = useState<Record<string, string>>({});
   const [testName, setTestName] = useState("");
   const [testPhone, setTestPhone] = useState("");
-  const [showToken, setShowToken] = useState(false);
-  const [showSecret, setShowSecret] = useState(false);
   const [showGoogleSetup, setShowGoogleSetup] = useState(false);
   const [googleClientId, setGoogleClientId] = useState("");
   const [googleClientSecret, setGoogleClientSecret] = useState("");
@@ -338,39 +330,6 @@ export default function SettingsPage() {
     },
   });
   const latestRateCard = rateCards.data?.items.find((item) => item.status === "active") ?? rateCards.data?.items[0];
-  const field = (
-    key: string,
-    label: string,
-    placeholder: string,
-    help?: string,
-  ) => (
-    <div className="min-w-0 space-y-2">
-      <label
-        htmlFor={key}
-        className="flex min-w-0 flex-wrap items-center gap-2 text-sm leading-tight font-medium text-zinc-200"
-      >
-        <span className="min-w-0 break-words">{label}</span>
-        <span className="text-red-400">*</span>
-        {key === "whatsapp_phone_id" && (
-          <HelpCircle className="h-4 w-4 shrink-0 cursor-help text-zinc-500" />
-        )}
-      </label>
-      <input
-        id={key}
-        value={
-          form[key] ??
-          settings.data?.[
-            key as "whatsapp_phone_id" | "whatsapp_waba_id"
-          ] ??
-          ""
-        }
-        onChange={(e) => setForm({ ...form, [key]: e.target.value })}
-        placeholder={placeholder}
-        className={credentialsInputClass}
-      />
-      {help && <p className="text-xs text-zinc-500">{help}</p>}
-    </div>
-  );
   const metaConnection = metaConnectionPresentation({
     metaConfigured: health.data?.metaConfigured ?? false,
     metaLive: health.data?.metaLive ?? false,
@@ -395,20 +354,21 @@ export default function SettingsPage() {
             text: "text-red-400",
           };
   return (
-    <div className="w-full min-w-0 max-w-[1120px] space-y-8 pb-20">
+    <div className="settings-page w-full min-w-0 max-w-[1180px] space-y-7 pb-20">
       <PageHeader
         title="Configurações"
-        subtitle="Gerencie sua conexão com a WhatsApp Business API"
+        subtitle="Canais, integrações e capacidade operacional em um só lugar."
       />
       {settings.error && <PageError message={settings.error.message} />}{" "}
       {health.error && <PageError message={health.error.message} />}
-      <div className="!mt-8 grid min-w-0 items-start gap-8 xl:grid-cols-[minmax(0,768px)_320px]">
-        <div className="min-w-0 space-y-8">
+      <div className="!mt-7 grid min-w-0 items-start gap-6 xl:grid-cols-[minmax(0,800px)_320px]">
+        <div className="min-w-0 space-y-6">
+          <WhatsAppChannelsPanel />
           <Card
-            className={`flex min-w-0 items-start gap-6 rounded-2xl p-6 ${metaTone.border}`}
+            className={`settings-health-card flex min-w-0 items-start gap-4 rounded-2xl p-5 ${metaTone.border}`}
           >
             <span
-              className={`shrink-0 rounded-2xl border p-4 ${metaTone.icon}`}
+              className={`shrink-0 rounded-xl border p-3 ${metaTone.icon}`}
             >
               {metaConnection.tone === "success" ? (
                 <CheckCircle2 size={30} />
@@ -417,97 +377,22 @@ export default function SettingsPage() {
               )}
             </span>
             <div className="min-w-0 flex-1">
-              <h2 className="text-xl font-semibold">{metaConnection.title}</h2>
-              <p className={`mt-3 break-words text-sm ${metaTone.text}`}>
+              <h2 className="text-base font-semibold">{metaConnection.title}</h2>
+              <p className={`mt-1.5 break-words text-sm leading-6 ${metaTone.text}`}>
                 {metaConnection.message}
               </p>
             </div>
           </Card>
           <Card className="p-6">
-            <h2 className="flex items-center gap-3 text-xl font-semibold">
-              <span className="h-7 w-1 rounded-full bg-primary-400" />
-              Configuração da API
+            <h2 className="flex items-center gap-3 text-base font-semibold">
+              <span className="h-5 w-1 rounded-full bg-primary-400" />
+              Operação dos envios
             </h2>
             <div className="mt-6 space-y-4">
-              {field(
-                "whatsapp_phone_id",
-                "Identificação do número de telefone (Phone Number ID)",
-                settings.data?.whatsapp_phone_id || "Ex: 123456789012345",
-                "Encontrado em: App Dashboard → WhatsApp → API Setup",
-              )}
-              {field(
-                "whatsapp_waba_id",
-                "Identificação da conta do WhatsApp Business (WABA ID)",
-                settings.data?.whatsapp_waba_id || "Ex: 987654321098765",
-                "Encontrado em: App Dashboard → WhatsApp → API Setup",
-              )}
-              <label className="block break-words text-sm text-zinc-200">
-                Token de acesso <span className="ml-2 text-red-400">*</span>
-                <span className="relative mt-2 block">
-                  <input
-                    readOnly
-                    type={showToken ? "text" : "password"}
-                    value={
-                      settings.data?.whatsapp_token.configured
-                        ? "••••••••••••••••"
-                        : ""
-                    }
-                    placeholder="EAAG..."
-                    className={`${credentialsInputClass} pr-11`}
-                  />
-                  <button
-                    type="button"
-                    aria-label="Exibir token"
-                    className="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center text-zinc-500"
-                    onClick={() => setShowToken(!showToken)}
-                  >
-                    {showToken ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </span>
-                <span className="mt-2 block text-xs text-zinc-500">
-                  💡 Use um System User Token para não expirar
-                </span>
-              </label>
-              <label className="block break-words text-sm text-zinc-200">
-                ID do Aplicativo (Meta App ID)
-                <input
-                  readOnly
-                  value={settings.data?.meta_app_id || ""}
-                  placeholder="Ex: 123456789012345"
-                  className={`mt-2 ${credentialsInputClass}`}
-                />
-                <span className="mt-2 block text-xs text-zinc-500">
-                  Necessário para templates com imagem/vídeo e validação de
-                  permissões
-                </span>
-              </label>
-              <label className="block break-words text-sm text-zinc-200">
-                Chave Secreta do Aplicativo (App Secret)
-                <span className="relative mt-2 block">
-                  <input
-                    readOnly
-                    type={showSecret ? "text" : "password"}
-                    value={
-                      settings.data?.meta_app_secret.configured
-                        ? "••••••••••••••••"
-                        : ""
-                    }
-                    className={`${credentialsInputClass} pr-11`}
-                  />
-                  <button
-                    type="button"
-                    aria-label="Exibir segredo"
-                    className="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center text-zinc-500"
-                    onClick={() => setShowSecret(!showSecret)}
-                  >
-                    {showSecret ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </span>
-                <span className="mt-2 block text-xs text-zinc-500">
-                  Necessário para validação de permissões. Configure como
-                  segredo do Worker.
-                </span>
-              </label>
+              <p className="rounded-xl border border-zinc-800 bg-zinc-950/30 p-4 text-sm text-zinc-400">
+                Números, WABAs e credenciais são administrados exclusivamente em Canais WhatsApp acima.
+                Instalações antigas são migradas automaticamente para um canal padrão.
+              </p>
               <div className="rounded-xl border border-zinc-800 bg-zinc-950/30 p-4">
                 <label htmlFor="throttle_mode" className="block text-sm font-medium text-zinc-200">
                   Velocidade de envio
@@ -550,14 +435,14 @@ export default function SettingsPage() {
               </a>
               <div className="flex flex-wrap gap-3 border-t border-zinc-800 pt-5">
                 <button
-                  className="rounded-full bg-zinc-800 px-5 py-2 text-sm"
+                  className={btnSecondary}
                   onClick={() => health.refetch()}
                 >
                   Testar Conexão
                 </button>
                 <Link
                   to="/settings/meta-diagnostics"
-                  className="inline-flex items-center rounded-full bg-zinc-800 px-5 py-2 text-sm hover:bg-zinc-700"
+                  className={btnSecondary}
                 >
                   Validar Permissões
                 </Link>
@@ -989,10 +874,10 @@ export default function SettingsPage() {
           <div className="mt-5 rounded-xl border border-zinc-800 p-4">
             <div className="flex items-center gap-2 text-sm">
               <Bot size={16} className="text-primary-400" />
-              Workers AI
+              OpenAI via AI Gateway
             </div>
             <p className="mt-2 text-xs text-zinc-500">
-              Provedor único · {health.data?.ai.ready ? "Ativo" : "Pendente"}
+              Chave própria do cliente · {health.data?.ai.ready ? "Ativo" : "Pendente"}
             </p>
           </div>
         </aside>

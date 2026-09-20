@@ -79,7 +79,7 @@ test("02 rota legada abre a mesma criação", async ({ page }) => {
 });
 
 test("rota canônica de listagem abre a aba Projetos", async ({ page }) => {
-  await page.route("**/api/template-projects", (route) =>
+  await page.route(/\/api\/template-projects(?:\?.*)?$/, (route) =>
     route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [] }) }),
   );
   await page.goto("/templates/projects");
@@ -165,14 +165,14 @@ test("11 salvar geração navega para o projeto criado", async ({ page }) => {
 });
 
 test("12 lista mostra estado vazio acionável", async ({ page }) => {
-  await page.route("**/api/template-projects", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [] }) }));
+  await page.route(/\/api\/template-projects(?:\?.*)?$/, (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [] }) }));
   await page.goto("/templates?tab=projects");
   await expect(page.getByText("Nenhum projeto criado.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Criar projeto" })).toBeVisible();
 });
 
 test("13 busca filtra projetos sem perder o resultado", async ({ page }) => {
-  await page.route("**/api/template-projects", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project([]), { ...project([]), id: "outro", title: "Outro projeto" }] }) }));
+  await page.route(/\/api\/template-projects(?:\?.*)?$/, (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project([]), { ...project([]), id: "outro", title: "Outro projeto" }] }) }));
   await page.goto("/templates?tab=projects");
   await page.getByPlaceholder("Buscar projetos...").fill("AUTOQA");
   await expect(page.getByText("Projeto AUTOQA", { exact: true }).first()).toBeVisible();
@@ -181,7 +181,7 @@ test("13 busca filtra projetos sem perder o resultado", async ({ page }) => {
 
 test("14 erro da lista é explícito e permite atualizar", async ({ page }) => {
   let failed = true;
-  await page.route("**/api/template-projects", (route) => failed ? route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Falha controlada da lista" }) }) : route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [] }) }));
+  await page.route(/\/api\/template-projects(?:\?.*)?$/, (route) => failed ? route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Falha controlada da lista" }) }) : route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [] }) }));
   await page.goto("/templates?tab=projects");
   await expect(page.getByRole("alert")).toContainText("Falha controlada da lista");
   failed = false;
@@ -191,7 +191,7 @@ test("14 erro da lista é explícito e permite atualizar", async ({ page }) => {
 
 test("15 lista mobile não corta ações", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.route("**/api/template-projects", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project([])] }) }));
+  await page.route(/\/api\/template-projects(?:\?.*)?$/, (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project([])] }) }));
   await page.goto("/templates?tab=projects");
   await expect(page.getByRole("button", { name: "Editar" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
@@ -248,7 +248,7 @@ test("21 renomeia projeto e encerra o modo de edição", async ({ page }) => {
 });
 
 test("22 excluir projeto exige confirmação", async ({ page }) => {
-  await page.route("**/api/template-projects", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project([])] }) }));
+  await page.route(/\/api\/template-projects(?:\?.*)?$/, (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project([])] }) }));
   await page.goto("/templates?tab=projects");
   await page.getByRole("button", { name: "Excluir" }).first().click();
   const dialog = page.getByRole("dialog", { name: "Excluir projeto?" });

@@ -1,11 +1,41 @@
 import { describe, expect, it } from "vitest";
-import { buildForkWrangler, classifyForkResources, deploymentId, deploymentResourceNames, parseCreatedD1Id, parseD1Databases, parseQueueNames, parseR2BucketNames } from "../scripts/lib/fork-bootstrap.mjs";
-import { assertRollbackCheckpoint, buildRollbackCheckpoint, parseActiveDeploymentVersion, parseTimeTravelBookmark } from "../scripts/lib/fork-release.mjs";
+import { assertOwnedQueueConsumer, buildForkWrangler, classifyDatabaseOwnership, classifyForkResources, deploymentId, deploymentResourceNames, parseCreatedD1Id, parseD1Databases, parseQueueConsumers, parseQueueNames, parseR2BucketNames, queueConsumerSpecs, resolveSecretInputs } from "../scripts/lib/fork-bootstrap.mjs";
+import { assertRollbackCheckpoint, buildRollbackCheckpoint, isMissingWorkerError, parseActiveDeploymentVersion, parseTimeTravelBookmark } from "../scripts/lib/fork-release.mjs";
 import { assertSchemaTransition, validateForkMigrationManifest } from "../scripts/lib/fork-migrations.mjs";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { runInNewContext } from "node:vm";
+
+describe("confirmação do cron no fork", () => {
+  const script = readFileSync(resolve("scripts/fork-deploy.mjs"), "utf8");
+  const functionSource = script.slice(script.indexOf("async function confirmScheduledTrigger()"), script.indexOf("\ntry {\n  const existingDatabase"));
+  async function confirm(cron: string, writes: string[]) {
+    return runInNewContext(`${functionSource}\nconfirmScheduledTrigger()`, {
+      process: { env: { CLOUDFLARE_ACCOUNT_ID: "test-account" } },
+      workerName: "smartzap-test", AbortSignal,
+      runWrangler: () => JSON.stringify({ type: "api_token", token: "synthetic-only" }),
+      fetch: async (url: string) => {
+        expect(url).toBe("https://api.cloudflare.com/client/v4/accounts/test-account/workers/scripts/smartzap-test/schedules");
+        expect(writes).toEqual([]);
+        return { ok: true, json: async () => ({ success: true, result: { schedules: [{ cron }] } }) };
+      },
+      queryD1: (sql: string) => writes.push(sql),
+    });
+  }
+  it("registra configurado somente após a consulta confirmar a frequência", async () => {
+    const writes: string[] = [];
+    await confirm("*/15 * * * *", writes);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain("'cron_config','passed'");
+  });
+  it("não grava sucesso quando a frequência remota está incorreta", async () => {
+    const writes: string[] = [];
+    await expect(confirm("0 * * * *", writes)).rejects.toThrow("Agendamento não confirmado");
+    expect(writes).toEqual([]);
+  });
+});
 
 const template = `{
   "name":"smartzap",
@@ -23,6 +53,56 @@ const template = `{
 }`;
 
 describe("bootstrap fork-first", () => {
+  it("reutiliza segredos remotos no upgrade e bloqueia rotação parcial", () => {
+    const idOnly = { SMARTZAP_INSTALL_ID: "smartzap-12ab34cd" };
+    expect(resolveSecretInputs(idOnly, true)).toEqual({
+      installId: "smartzap-12ab34cd",
+      secrets: null,
+    });
+    expect(() => resolveSecretInputs(idOnly, false)).toThrow(/MASTER_PASSWORD/);
+    expect(() => resolveSecretInputs({
+      ...idOnly,
+      MASTER_PASSWORD: "senha-segura-comprida",
+    }, true)).toThrow(/informados juntos/);
+    expect(resolveSecretInputs({
+      ...idOnly,
+      MASTER_PASSWORD: "senha-segura-comprida",
+      SMARTZAP_VAULT_KEY: "A".repeat(43),
+    }, true).secrets).toEqual({
+      MASTER_PASSWORD: "senha-segura-comprida",
+      SMARTZAP_VAULT_KEY: "A".repeat(43),
+    });
+  });
+
+  it("adota somente uma instalação pronta criada pelo provisionador", () => {
+    const tables = ["contacts", "settings", "setup_installation", "smartzap_install_migrations", "smartzap_release_metadata"];
+    expect(classifyDatabaseOwnership({
+      created: false,
+      tables,
+      workerName: "smartzap-12ab34cd",
+      provisionerStatus: "ready",
+      provisionerBaseline: "0001_fresh_install.sql",
+    })).toBe("adopt-provisioner");
+    expect(() => classifyDatabaseOwnership({
+      created: false,
+      tables,
+      workerName: "smartzap-12ab34cd",
+      provisionerStatus: "provisioning",
+      provisionerBaseline: "0001_fresh_install.sql",
+    })).toThrow(/ledger reconhecido/);
+    expect(() => classifyDatabaseOwnership({
+      created: false,
+      tables: ["contacts", "settings"],
+      workerName: "smartzap-12ab34cd",
+    })).toThrow(/ledger reconhecido/);
+    expect(classifyDatabaseOwnership({
+      created: false,
+      tables: ["smartzap_install_guard"],
+      workerName: "smartzap-12ab34cd",
+      guardOwner: "smartzap-12ab34cd",
+    })).toBe("owned");
+  });
+
   it("deriva produção e staging físicos do mesmo identificador", () => {
     expect(deploymentId("smartzap-12ab34cd")).toBe("smartzap-12ab34cd");
     expect(deploymentId("smartzap-12ab34cd", true)).toBe("smartzap-12ab34cd-staging");
@@ -42,6 +122,7 @@ describe("bootstrap fork-first", () => {
     expect(parsed.r2_buckets[0].bucket_name).toBe("smartzap-12ab34cd-staging-media");
     expect(parsed.workflows.map((item: { name: string }) => item.name)).toEqual(["smartzap-12ab34cd-staging-campaign-send", "smartzap-12ab34cd-staging-setup-health"]);
     expect(parsed.vars).toEqual(expect.objectContaining({ ENVIRONMENT: "staging", SMARTZAP_VERSION: "1.2.3-rc.1", SMARTZAP_COMMIT: "abc123", SMARTZAP_SCHEMA_VERSION: "7" }));
+    expect(parsed.env).toBeUndefined();
   });
 
   it("lê respostas D1 sem depender de IDs fixos", () => {
@@ -65,6 +146,26 @@ describe("bootstrap fork-first", () => {
     expect(parseQueueNames(table)).toEqual(["smartzap-12ab34cd-meta-webhooks", "smartzap-12ab34cd-meta-conversions"]);
   });
 
+  it("retoma consumidores de Queue somente quando pertencem ao Worker esperado", () => {
+    const names = deploymentResourceNames("smartzap-12ab34cd-staging");
+    expect(queueConsumerSpecs(names)).toEqual([
+      expect.objectContaining({ queue: names.webhookQueue, batchSize: 50, deadLetterQueue: names.webhookDlq }),
+      expect.objectContaining({ queue: names.automationQueue, maxRetries: 3, deadLetterQueue: names.automationDlq }),
+      expect.objectContaining({ queue: names.conversionQueue, maxRetries: 5 }),
+    ]);
+    const consumers = parseQueueConsumers(JSON.stringify([{
+      consumer_id: "consumer-1",
+      type: "worker",
+      script: names.worker,
+      settings: { batch_size: 50, max_retries: 5, max_wait_time_ms: 2000 },
+      dead_letter_queue: names.webhookDlq,
+    }]));
+    expect(assertOwnedQueueConsumer(names.webhookQueue, consumers, names.worker)).toEqual(expect.objectContaining({ id: "consumer-1", script: names.worker }));
+    expect(assertOwnedQueueConsumer(names.webhookQueue, [], names.worker)).toBeNull();
+    expect(() => assertOwnedQueueConsumer(names.webhookQueue, [{ ...consumers[0], script: "outro-worker" }], names.worker)).toThrow(/outro-worker/);
+    expect(() => assertOwnedQueueConsumer(names.webhookQueue, [{ ...consumers[0], type: "http_pull", script: "" }], names.worker)).toThrow(/http_pull/);
+  });
+
   it("bloqueia R2 ou Queue órfã antes de criar um D1", () => {
     const names = deploymentResourceNames("smartzap-12ab34cd");
     expect(() => classifyForkResources({ database: null, buckets: [names.media], queues: [], names })).toThrow(/sem o D1 reservado/);
@@ -84,12 +185,28 @@ describe("bootstrap fork-first", () => {
     expect(() => assertRollbackCheckpoint(checkpoint, "smartzap-deadbeef")).toThrow(/não pertence/);
   });
 
+  it("distingue uma instalação retomável sem Worker de falhas reais da Cloudflare", () => {
+    expect(isMissingWorkerError({
+      stderr: "Worker does not exist [code: 10007]",
+      message: "Command failed: wrangler deployments list",
+    })).toBe(true);
+    expect(isMissingWorkerError({ stderr: "Worker does not exist" })).toBe(false);
+    expect(isMissingWorkerError({ stderr: "Authentication error [code: 10000]" })).toBe(false);
+    expect(isMissingWorkerError(new Error("network timeout"))).toBe(false);
+  });
+
   it("valida a cadeia real de migration e bloqueia checksum divergente antes do deploy", () => {
     const manifest = validateForkMigrationManifest(resolve(import.meta.dirname, ".."));
-    expect(manifest.schemaVersion).toBe(3);
-    expect(assertSchemaTransition({ currentSchema: 1, targetSchema: 3, manifest }).map((migration) => migration.file)).toEqual(["0002_release_history.sql", "0003_repair_legacy_status_marker.sql"]);
-    expect(assertSchemaTransition({ currentSchema: 2, targetSchema: 3, manifest }).map((migration) => migration.file)).toEqual(["0003_repair_legacy_status_marker.sql"]);
-    expect(assertSchemaTransition({ currentSchema: 3, targetSchema: 3, manifest })).toEqual([]);
+    expect(manifest.schemaVersion).toBe(19);
+    for (let currentSchema = 1; currentSchema <= manifest.schemaVersion; currentSchema++) {
+      expect(assertSchemaTransition({
+        currentSchema,
+        targetSchema: manifest.schemaVersion,
+        manifest,
+      }).map((migration) => migration.file)).toEqual(
+        manifest.migrations.slice(currentSchema).map((migration) => migration.file),
+      );
+    }
 
     const root = mkdtempSync(join(tmpdir(), "smartzap-migration-"));
     mkdirSync(join(root, "release"), { recursive: true });

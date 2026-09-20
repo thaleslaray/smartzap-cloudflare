@@ -12,6 +12,7 @@ import {
 } from "../components/ui";
 type Run = {
   campaign_id: string;
+  channel_id: string | null;
   name: string;
   template_name: string;
   sent: number;
@@ -23,6 +24,7 @@ type Run = {
 };
 type Data = {
   rangeDays: number;
+  channelId: string | null;
   totals: {
     runs: number;
     throughput_mps: {
@@ -36,11 +38,17 @@ type Data = {
   runs: Run[];
   hint: string;
 };
+type Channel = { id: string; displayName: string | null; phoneNumber: string | null; phoneNumberId: string };
 export default function Performance() {
   const [range, setRange] = useState(30);
+  const [channelId, setChannelId] = useState("");
   const query = useQuery({
-    queryKey: ["performance", range],
-    queryFn: () => api<Data>(`/api/dashboard/performance?rangeDays=${range}`),
+    queryKey: ["performance", range, channelId],
+    queryFn: () => api<Data>(`/api/dashboard/performance?rangeDays=${range}${channelId ? `&channelId=${encodeURIComponent(channelId)}` : ""}`),
+  });
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: Channel[] }>("/api/whatsapp-channels"),
   });
   if (query.isLoading) return <PageLoading label="Calculando performance…" />;
   if (query.error) return <PageError message={query.error.message} />;
@@ -53,7 +61,20 @@ export default function Performance() {
         title="Performance"
         subtitle="Baselines reais de execução das campanhas"
         action={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <select
+              aria-label="Número do WhatsApp"
+              className={inputClass}
+              value={channelId}
+              onChange={(e) => setChannelId(e.target.value)}
+            >
+              <option value="">Todos os números</option>
+              {(channels.data?.channels ?? []).map((channel) => (
+                <option key={channel.id} value={channel.id}>
+                  {channel.displayName || channel.phoneNumber || channel.phoneNumberId}
+                </option>
+              ))}
+            </select>
             <select
               aria-label="Período"
               className={inputClass}

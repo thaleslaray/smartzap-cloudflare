@@ -6,7 +6,7 @@ import {
   handleFlowRequest,
   isValidFlowSignature,
 } from "../whatsapp/flow-endpoint";
-import { getMetaSecrets } from "../whatsapp/credentials";
+import { getWebhookMetaCandidates } from "../whatsapp/credentials";
 
 const encryptedRequestSchema = z.object({
   // 10 MB de payload claro mais overhead de Base64/GCM.
@@ -17,27 +17,30 @@ const encryptedRequestSchema = z.object({
 
 export const flowEndpointRoutes = new Hono<{ Bindings: Env }>()
   .get("/", async (c) => {
-    const meta = await getMetaSecrets(c.env).catch(() => null);
+    const candidates = await getWebhookMetaCandidates(c.env).catch(() => []);
     return c.json({
       status: c.env.FLOW_PRIVATE_KEY ? "ready" : "not_configured",
-      signatureValidation: Boolean(meta?.appSecret),
+      signatureValidation: candidates.length > 0,
     });
   })
   .post("/", async (c) => {
     if (!c.env.FLOW_PRIVATE_KEY)
       return c.json({ error: "endpoint não configurado" }, 503);
-    const meta = await getMetaSecrets(c.env).catch(() => null);
-    if (!meta) return c.json({ error: "Meta não configurada" }, 503);
+    const candidates = await getWebhookMetaCandidates(c.env).catch(() => []);
+    if (candidates.length === 0) return c.json({ error: "Meta não configurada" }, 503);
     const rawBody = await c.req.text();
     if (new TextEncoder().encode(rawBody).byteLength > 15_000_000)
       return c.json({ error: "request acima do limite" }, 413);
-    if (
-      !(await isValidFlowSignature(
+    const signatureMatches = await Promise.all(candidates.map(({ meta }) =>
+      isValidFlowSignature(
         rawBody,
         c.req.header("x-hub-signature-256"),
         meta.appSecret,
-      ))
-    )
+      )))
+    const verifiedAppSecrets = candidates
+      .filter((_, index) => signatureMatches[index])
+      .map(({ meta }) => meta.appSecret)
+    if (verifiedAppSecrets.length === 0)
       return new Response(null, { status: 432 });
     let parsed: unknown;
     try {
@@ -62,7 +65,12 @@ export const flowEndpointRoutes = new Hono<{ Bindings: Env }>()
     let success = true;
     let errorCode: string | null = null;
     try {
-      response = await handleFlowRequest(c.env.DB, decrypted.body, c.env);
+      response = await handleFlowRequest(
+        c.env.DB,
+        decrypted.body,
+        c.env,
+        verifiedAppSecrets,
+      );
     } catch (error) {
       success = false;
       errorCode = error instanceof Error

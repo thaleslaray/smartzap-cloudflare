@@ -86,12 +86,26 @@ export function buildInstallCanaryManifest({ prefix, release, generatedAt = new 
       requireEmptyBacklogBeforeDelete: true,
     },
   };
-  return { ...manifest, fingerprintSha256: fingerprintManifest(manifest) };
+  return {
+    ...manifest,
+    releaseFingerprintSha256: fingerprintRelease(manifest.release),
+    fingerprintSha256: fingerprintManifest(manifest),
+  };
+}
+
+export function fingerprintRelease(release) {
+  return createHash("sha256").update(JSON.stringify(canonicalize({
+    repository: String(release?.repository ?? "").replace(/\/$/, ""),
+    commit: String(release?.commit ?? ""),
+    tag: String(release?.tag ?? ""),
+    snapshotSha256: String(release?.snapshotSha256 ?? ""),
+  }))).digest("hex");
 }
 
 export function fingerprintManifest(manifest) {
   const clean = { ...manifest };
   delete clean.fingerprintSha256;
+  delete clean.releaseFingerprintSha256;
   return createHash("sha256").update(JSON.stringify(canonicalize(clean))).digest("hex");
 }
 
@@ -100,6 +114,8 @@ export function assertManifestIntegrity(manifest) {
   if (manifest?.schemaVersion !== 1) throw new Error("Versão de manifesto de canário não suportada.");
   const actual = fingerprintManifest(manifest);
   if (actual !== manifest?.fingerprintSha256) throw new Error("O manifesto do canário foi alterado depois de gerado.");
+  const releaseFingerprint = fingerprintRelease(manifest?.release);
+  if (releaseFingerprint !== manifest?.releaseFingerprintSha256) throw new Error("O fingerprint da release não corresponde à identidade imutável declarada.");
   if (!/^[a-f0-9]{40}$/.test(manifest?.release?.commit ?? "")) throw new Error("O manifesto não aponta para um commit Git imutável.");
   if (!/^v\d+\.\d+\.\d+-rc\.\d+$/.test(manifest?.release?.tag ?? "")) throw new Error("O manifesto não aponta para uma tag RC válida.");
   const expectedDeploySource = `${String(manifest?.release?.repository ?? "").replace(/\/$/, "")}/tree/${manifest?.release?.tag ?? ""}`;
@@ -164,11 +180,19 @@ export function assessInstallCanarySnapshot({ phase, snapshot, manifest }) {
   }
 
   if (phase === "setup-complete") {
+    const messageStates = snapshot?.app?.messageStates ?? {};
+    const deliveryConfirmed = messageStates.delivered === true || messageStates.read === true;
     exactCheck(checks, "app:reachable", snapshot?.app?.reachable, true, "Worker acessível");
     exactCheck(checks, "app:setup", snapshot?.app?.setupCompleted, true, "Assistente de configuração concluído");
-    exactCheck(checks, "app:sent", snapshot?.app?.messageStates?.sent, true, "Mensagem enviada");
-    exactCheck(checks, "app:delivered", snapshot?.app?.messageStates?.delivered, true, "Mensagem entregue");
-    exactCheck(checks, "app:read", snapshot?.app?.messageStates?.read, true, "Mensagem lida");
+    exactCheck(checks, "app:sent", messageStates.sent, true, "Mensagem enviada");
+    exactCheck(checks, "app:delivery", deliveryConfirmed, true, "Entrega confirmada por delivered ou read");
+    checks.push({
+      id: "app:read-optional",
+      passed: true,
+      detail: messageStates.read === true
+        ? "Leitura confirmada como evidência adicional opcional"
+        : "Leitura não confirmada; entrega já comprovada sem bloquear o setup",
+    });
     exactCheck(checks, "queue:backlog", Number(snapshot?.queuesState?.backlogTotal ?? -1), 0, "Filas sem backlog");
     exactCheck(checks, "queue:dlq", Number(snapshot?.queuesState?.dlqTotal ?? -1), 0, "DLQs vazias");
   }
@@ -178,6 +202,7 @@ export function assessInstallCanarySnapshot({ phase, snapshot, manifest }) {
     phase,
     passed: failed.length === 0,
     manifestFingerprint: manifest.fingerprintSha256,
+    releaseFingerprint: manifest.releaseFingerprintSha256,
     checks,
     failures: failed.map((check) => check.detail),
   };
@@ -218,14 +243,14 @@ export function assessInstallHomologationMatrix(matrix) {
   matrixCheck(checks, "matrix:free", freeCount >= 2, `Duas contas gratuitas exigidas; recebido ${freeCount}`);
   matrixCheck(checks, "matrix:paid", paidCount >= 1, `Uma conta paga exigida; recebido ${paidCount}`);
 
-  const releaseFingerprints = installs.map((entry) => String(entry?.manifestFingerprint ?? ""));
+  const releaseFingerprints = installs.map((entry) => String(entry?.releaseFingerprint ?? ""));
   matrixCheck(
     checks,
     "matrix:same-release",
     releaseFingerprints.length >= 3
       && releaseFingerprints.every((value) => /^[a-f0-9]{64}$/.test(value))
       && new Set(releaseFingerprints).size === 1,
-    "As três instalações usam a mesma release imutável",
+    "As três instalações usam a mesma release imutável, independentemente do prefixo exclusivo de cada instalação",
   );
 
   for (const [index, entry] of installs.entries()) {
@@ -238,7 +263,10 @@ export function assessInstallHomologationMatrix(matrix) {
       matrixCheck(
         checks,
         `${label}:${phase}`,
-        report?.phase === phase && report?.passed === true && report?.manifestFingerprint === entry?.manifestFingerprint,
+        report?.phase === phase
+          && report?.passed === true
+          && report?.manifestFingerprint === entry?.manifestFingerprint
+          && report?.releaseFingerprint === entry?.releaseFingerprint,
         `${phase} aprovado e vinculado ao manifesto da instalação`,
       );
     }

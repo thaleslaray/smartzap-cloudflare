@@ -1,5 +1,15 @@
 import type { CreatedResource, InstallationRecord, InstallPlan, ProvisionerEnv } from "./types";
 
+const LEASE_DURATION_SQL = "+30 minutes";
+const STALE_HEARTBEAT_SQL = "-60 seconds";
+
+export class InstallationLeaseError extends Error {
+  constructor(message = "A posse segura da instalação expirou") {
+    super(message);
+    this.name = "InstallationLeaseError";
+  }
+}
+
 export class InstallationRepository {
   constructor(private readonly env: ProvisionerEnv) {}
 
@@ -32,26 +42,43 @@ export class InstallationRepository {
     const result = await this.env.PROVISIONER_DB.prepare(`
       UPDATE provisioner_installations
       SET session_id = ?, status = 'running', plan_json = ?, error_code = NULL, error_detail = NULL,
-          lease_token = ?, lease_expires_at = datetime('now', '+30 minutes'), updated_at = CURRENT_TIMESTAMP
+          lease_token = ?, lease_expires_at = datetime('now', '${LEASE_DURATION_SQL}'), updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-        AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= CURRENT_TIMESTAMP)
+        AND (
+          lease_token IS NULL
+          OR lease_expires_at IS NULL
+          OR lease_expires_at <= CURRENT_TIMESTAMP
+          OR updated_at <= datetime('now', '${STALE_HEARTBEAT_SQL}')
+        )
     `).bind(sessionId, JSON.stringify(plan), leaseToken, id).run();
-    if (changes(result) !== 1) throw new Error("Esta instalação já está sendo executada. Aguarde a tentativa atual terminar.");
+    if (changes(result) !== 1)
+      throw new InstallationLeaseError("A instalação anterior ainda está ativa. Aguarde até um minuto e tente novamente.");
     await this.event(id, "info", "INSTALL_STARTED", `Release ${plan.releaseVersion}`);
     return leaseToken;
+  }
+
+  async heartbeat(id: string, leaseToken: string): Promise<void> {
+    const result = await this.env.PROVISIONER_DB.prepare(`
+      UPDATE provisioner_installations
+      SET lease_expires_at = datetime('now', '${LEASE_DURATION_SQL}'), updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND lease_token = ? AND status = 'running'
+    `).bind(id, leaseToken).run();
+    if (changes(result) !== 1) throw new InstallationLeaseError();
   }
 
   async addResource(id: string, leaseToken: string, resource: CreatedResource): Promise<void> {
     const record = await this.byId(id);
     if (!record) throw new Error("Instalação não encontrada");
     const progress = parseProgress(record.progress_json);
-    if (!progress.some((item) => item.kind === resource.kind && item.name === resource.name)) progress.push(resource);
+    const index = progress.findIndex((item) => item.kind === resource.kind && item.name === resource.name);
+    if (index < 0) progress.push(resource);
+    else progress[index] = resource;
     const result = await this.env.PROVISIONER_DB.prepare(`
       UPDATE provisioner_installations
-      SET progress_json = ?, lease_expires_at = datetime('now', '+30 minutes'), updated_at = CURRENT_TIMESTAMP
+      SET progress_json = ?, lease_expires_at = datetime('now', '${LEASE_DURATION_SQL}'), updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND lease_token = ?
     `).bind(JSON.stringify(progress), id, leaseToken).run();
-    if (changes(result) !== 1) throw new Error("A posse segura da instalação expirou");
+    if (changes(result) !== 1) throw new InstallationLeaseError();
     await this.event(id, "info", "RESOURCE_READY", `${resource.kind}:${resource.name}`);
   }
 
@@ -61,19 +88,19 @@ export class InstallationRepository {
       SET status = 'complete', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND lease_token = ?
     `).bind(id, leaseToken).run();
-    if (changes(result) !== 1) throw new Error("A posse segura da instalação expirou antes da conclusão");
+    if (changes(result) !== 1) throw new InstallationLeaseError("A posse segura da instalação expirou antes da conclusão");
     await this.event(id, "info", "INSTALL_COMPLETE", "Provisionamento concluído");
   }
 
   async fail(id: string, leaseToken: string, error: unknown, rolledBack: boolean, remaining: CreatedResource[]): Promise<void> {
     const detail = safeError(error);
-    await this.env.PROVISIONER_DB.prepare(`
+    const result = await this.env.PROVISIONER_DB.prepare(`
       UPDATE provisioner_installations
       SET status = ?, progress_json = ?, error_code = 'PROVISION_FAILED', error_detail = ?,
           lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND lease_token = ?
     `).bind(rolledBack ? "rolled_back" : "failed", JSON.stringify(remaining), detail, id, leaseToken).run();
-    await this.event(id, "error", "PROVISION_FAILED", detail);
+    if (changes(result) === 1) await this.event(id, "error", "PROVISION_FAILED", detail);
   }
 
   async event(id: string, level: "info" | "warning" | "error", code: string, detail: string): Promise<void> {

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">SmartZap</title>
+  <desc id="desc">Ícone verde do SmartZap com raio claro e detalhe amarelo.</desc>
+  <rect width="1024" height="1024" rx="220" fill="#f4f7f2"/>
+  <rect x="226" y="242" width="592" height="592" rx="188" fill="#f1b84b"/>
+  <rect x="206" y="206" width="592" height="592" rx="188" fill="#173e2a"/>
+  <path d="M548 308 369 540c-17 22-1 54 27 54h97l-20 122c-6 36 40 55 61 26l169-230c16-22 0-53-27-53h-91l19-126c5-36-34-53-56-25Z" fill="#d6ffe4"/>
+</svg>

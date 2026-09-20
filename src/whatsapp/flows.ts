@@ -606,6 +606,12 @@ export async function getMetaFlowPreview(params: {
   return typeof preview.preview_url === "string" ? preview.preview_url : null;
 }
 
+export const SMARTZAP_COEXISTENCE_WEBHOOK_FIELDS = [
+  "history",
+  "smb_app_state_sync",
+  "smb_message_echoes",
+] as const;
+
 export const SMARTZAP_META_WEBHOOK_FIELDS = [
   "messages",
   "calls",
@@ -621,6 +627,7 @@ export const SMARTZAP_META_WEBHOOK_FIELDS = [
   "phone_number_name_update",
   "security",
   "business_username_updates",
+  ...SMARTZAP_COEXISTENCE_WEBHOOK_FIELDS,
   "template_category_update",
   "flows",
 ] as const;

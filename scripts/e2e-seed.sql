@@ -1,18 +1,18 @@
-INSERT OR IGNORE INTO templates (name, language, category, status, components)
-VALUES ('e2e_marketing_simples', 'pt_BR', 'MARKETING', 'APPROVED', '[]');
+INSERT OR REPLACE INTO templates (account_id, name, language, category, status, components)
+VALUES ('e2e-whatsapp-account', 'e2e_marketing_simples', 'pt_BR', 'MARKETING', 'APPROVED', '[]');
 
-INSERT OR IGNORE INTO templates (name, language, category, status, components)
+INSERT OR REPLACE INTO templates (account_id, name, language, category, status, components)
 VALUES (
-  'e2e_template_variaveis', 'pt_BR', 'UTILITY', 'APPROVED',
+  'e2e-whatsapp-account', 'e2e_template_variaveis', 'pt_BR', 'UTILITY', 'APPROVED',
   '[{"type":"HEADER","text":"Olá {{1}}"},{"type":"BODY","text":"Telefone: {{1}}"},{"type":"BUTTONS","buttons":[{"type":"URL","url":"https://example.test/{{1}}"}]}]'
 );
 
 INSERT OR REPLACE INTO templates (
-  name, language, meta_id, category, status, components, quality_score,
+  account_id, name, language, meta_id, category, status, components, quality_score,
   status_reason, status_detail, status_recommendation, status_event_at,
   pending_category, category_update_at, category_event_at
 ) VALUES (
-  'e2e_template_ciclo_meta', 'pt_BR', '9000000000001', 'UTILITY', 'REJECTED',
+  'e2e-whatsapp-account', 'e2e_template_ciclo_meta', 'pt_BR', '9000000000001', 'UTILITY', 'REJECTED',
   '[{"type":"BODY","text":"Olá {{1}}, acompanhe seu pedido."}]', 'YELLOW',
   'INVALID_FORMAT', 'As variáveis do corpo precisam de contexto descritivo.',
   'Inclua texto antes e depois de cada variável.', 1754000000,
@@ -21,6 +21,18 @@ INSERT OR REPLACE INTO templates (
 
 -- Garante que o smoke jamais consiga ultrapassar o preflight de disparo.
 DELETE FROM settings WHERE key IN ('whatsapp_phone_id', 'whatsapp_waba_id');
+INSERT OR IGNORE INTO whatsapp_accounts (
+  id, waba_id, display_name, credential_vault_name, authorization_status
+) VALUES (
+  'e2e-whatsapp-account', '2222200000', 'WABA E2E', 'meta_credentials', 'active'
+);
+INSERT OR REPLACE INTO whatsapp_channels (
+  id, account_id, phone_number_id, display_phone_number, display_name,
+  connection_mode, is_default, status
+) VALUES (
+  'e2e-whatsapp-channel', 'e2e-whatsapp-account', '1111100000',
+  '+55 11 4000-0000', 'Remetente E2E', 'cloud_api_exclusive', 1, 'active'
+);
 
 -- O E2E determinístico não consulta provedores públicos de câmbio.
 INSERT OR REPLACE INTO settings (key, value) VALUES

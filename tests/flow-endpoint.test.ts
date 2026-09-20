@@ -14,6 +14,7 @@ import {
   getMetaFlowEncryptionPublicKeyStatus,
   validateFlowEncryptionKeyPair,
 } from "../src/whatsapp/flows";
+import { writeVaultJson } from "../src/security/vault";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -28,6 +29,20 @@ function base64(buffer: ArrayBuffer): string {
 function pem(buffer: ArrayBuffer, label: string): string {
   const body = base64(buffer).match(/.{1,64}/g)?.join("\n") ?? "";
   return `-----BEGIN ${label}-----\n${body}\n-----END ${label}-----`;
+}
+
+async function signedFlowToken(flowToken: string, appSecret: string): Promise<string> {
+  const encode = (value: unknown) => btoa(JSON.stringify(value))
+    .replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  const header = encode({ alg: "HS256", typ: "JWT" });
+  const payload = encode({ flow_token: flowToken });
+  const key = await crypto.subtle.importKey(
+    "raw", encoder.encode(appSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const signature = base64(await crypto.subtle.sign(
+    "HMAC", key, encoder.encode(`${header}.${payload}`),
+  )).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  return `${header}.${payload}.${signature}`;
 }
 
 describe("endpoint criptografado de MiniApps", () => {
@@ -166,6 +181,65 @@ describe("endpoint criptografado de MiniApps", () => {
     const jwt = `${header}.${payload}.${signature}`;
     expect(await isValidFlowTokenSignature("smartzap:123456789:nonce", jwt, "app-secret")).toBe(true);
     expect(await isValidFlowTokenSignature("smartzap:123456789:outro", jwt, "app-secret")).toBe(false);
+  });
+
+  it("vincula a assinatura Data API ao app do canal da MiniApp", async () => {
+    const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 10);
+    const accountId = `flow-account-${suffix}`;
+    const channelId = `flow-channel-${suffix}`;
+    const flowId = crypto.randomUUID();
+    const submissionId = crypto.randomUUID();
+    const metaFlowId = `7788${Date.now().toString().slice(-8)}`;
+    const flowToken = `smartzap:${metaFlowId}:${submissionId}`;
+    const vaultName = `meta_flow_${suffix}`;
+    const appSecret = `flow-app-secret-${suffix}`;
+    await writeVaultJson(env.DB, env.SMARTZAP_VAULT_KEY!, vaultName, {
+      token: `flow-token-${suffix}`,
+      appId: `76543${Date.now().toString().slice(-6)}`,
+      appSecret,
+      verifyToken: `flow-verify-${suffix}`,
+      callbackUrl: "https://flow.example/webhook",
+      graphVersion: "v26.0",
+    });
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,?3)",
+      ).bind(accountId, `flow-waba-${suffix}`, vaultName),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')",
+      ).bind(channelId, accountId, `flow-phone-${suffix}`),
+      env.DB.prepare(
+        `INSERT INTO flows(id,channel_id,name,status,meta_id,definition_json)
+         VALUES(?1,?2,'Flow secundário','DRAFT',?3,?4)`,
+      ).bind(flowId, channelId, metaFlowId, JSON.stringify({ screens: [{ id: "start" }] })),
+      env.DB.prepare(
+        `INSERT INTO flow_submissions(id,flow_local_id,meta_flow_id,flow_token,status)
+         VALUES(?1,?2,?3,?4,'sent')`,
+      ).bind(submissionId, flowId, metaFlowId, flowToken),
+    ]);
+    const request = {
+      action: "INIT" as const,
+      version: "4.0",
+      flow_token: flowToken,
+      flow_token_signature: await signedFlowToken(flowToken, appSecret),
+    };
+    try {
+      await expect(handleFlowRequest(env.DB, request, env, [env.META_APP_SECRET!]))
+        .rejects.toThrow("não corresponde ao canal");
+      await expect(handleFlowRequest(env.DB, request, env, [appSecret]))
+        .resolves.toEqual({ screen: "SCREEN_A", data: {} });
+    } finally {
+      const flowTokenHash = [...new Uint8Array(await crypto.subtle.digest(
+        "SHA-256", encoder.encode(flowToken),
+      ))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+      await env.DB.prepare("DELETE FROM flow_endpoint_actions WHERE flow_token_hash=?1")
+        .bind(flowTokenHash).run();
+      await env.DB.prepare("DELETE FROM flow_submissions WHERE id=?1").bind(submissionId).run();
+      await env.DB.prepare("DELETE FROM flows WHERE id=?1").bind(flowId).run();
+      await env.DB.prepare("DELETE FROM whatsapp_channels WHERE id=?1").bind(channelId).run();
+      await env.DB.prepare("DELETE FROM whatsapp_accounts WHERE id=?1").bind(accountId).run();
+      await env.DB.prepare("DELETE FROM secret_vault WHERE name=?1").bind(vaultName).run();
+    }
   });
 
   it("exige submissão exata e devolve a mesma resposta no replay", async () => {

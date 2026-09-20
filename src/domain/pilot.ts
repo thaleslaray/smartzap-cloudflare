@@ -20,23 +20,6 @@ function assertPilotSendingEnabled(env: Env): void {
     throw new PilotSafetyError('Kill switch do piloto está desligado.', 503)
 }
 
-export function assertPilotTimeWindow(env: Env, now = new Date()): void {
-  if (!pilotIsEnforced(env) || env.PILOT_TIME_WINDOW_ENABLED !== 'true') return
-  const hour = Number(new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Sao_Paulo',
-    hour: '2-digit',
-    hourCycle: 'h23',
-  }).format(now))
-  if (
-    (!Number.isInteger(hour) || hour < 9 || hour >= 20) &&
-    env.PILOT_SUPERVISED_OUTSIDE_WINDOW !== 'true'
-  )
-    throw new PilotSafetyError(
-      'Canário real permitido somente entre 09:00 e 20:00 no horário de São Paulo.',
-      503,
-    )
-}
-
 function pilotDailyRunLimit(env: Env): number {
   if (!pilotIsEnforced(env)) return Number.MAX_SAFE_INTEGER
   const parsed = Number(env.PILOT_MAX_RUNS_PER_DAY)
@@ -148,7 +131,6 @@ export async function reservePilotAttempt(
 ): Promise<string | null> {
   if (!pilotIsEnforced(env)) return null
   assertPilotRecipient(env, input.phone)
-  assertPilotTimeWindow(env)
   const normalized = normalizePhone(input.phone)!
   const id = crypto.randomUUID()
   const dailyRunLimit = pilotDailyRunLimit(env)
@@ -224,8 +206,8 @@ export function pilotConfiguration(env: Env): {
     recipientAllowlistSize,
     templateAllowlistConfigured: templateAllowlist(env).size > 0,
     maxAttempts: enforced && Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 3 ? rawLimit : null,
-    timeWindowEnabled: env.PILOT_TIME_WINDOW_ENABLED === 'true',
-    supervisedOutsideWindow: env.PILOT_SUPERVISED_OUTSIDE_WINDOW === 'true',
+    timeWindowEnabled: false,
+    supervisedOutsideWindow: false,
     maxRunsPerDay:
       enforced &&
       Number.isInteger(rawDailyLimit) &&

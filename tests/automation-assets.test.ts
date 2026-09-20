@@ -9,6 +9,97 @@ import { FLOW_TEMPLATES } from "../app/lib/flow-templates";
 const AUTH = { "x-api-key": "dev-api-key", "content-type": "application/json" };
 afterEach(() => vi.unstubAllGlobals());
 describe("MiniApps e formulários", () => {
+  it("isola a MiniApp no canal escolhido e envia pelo Phone Number ID persistido", async () => {
+    const suffix = Date.now().toString().slice(-8);
+    const accountId = `flow_account_${suffix}`;
+    const otherAccountId = `flow_account_other_${suffix}`;
+    const channelId = `flow_channel_${suffix}`;
+    const otherChannelId = `flow_channel_other_${suffix}`;
+    const phoneNumberId = `71${suffix}`;
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')",
+      ).bind(accountId, `81${suffix}`),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')",
+      ).bind(channelId, accountId, phoneNumberId),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')",
+      ).bind(otherAccountId, `82${suffix}`),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')",
+      ).bind(otherChannelId, otherAccountId, `72${suffix}`),
+    ]);
+    const ambiguousFlow = await SELF.fetch("https://x.com/api/flows", {
+      method: "POST",
+      headers: AUTH,
+      body: JSON.stringify({ name: `MiniApp ambígua ${suffix}` }),
+    });
+    expect(ambiguousFlow.status).toBe(409);
+    expect(await ambiguousFlow.json()).toEqual({
+      error: "selecione o canal do WhatsApp para continuar",
+      code: "CHANNEL_REQUIRED",
+    });
+    const ambiguousProject = await SELF.fetch("https://x.com/api/template-projects", {
+      method: "POST",
+      headers: AUTH,
+      body: JSON.stringify({ title: `Projeto ambíguo ${suffix}`, strategy: "utility" }),
+    });
+    expect(ambiguousProject.status).toBe(409);
+    expect(await ambiguousProject.json()).toEqual({
+      error: "selecione o canal do WhatsApp para continuar",
+      code: "CHANNEL_REQUIRED",
+    });
+    const created = await SELF.fetch(`https://x.com/api/flows?channelId=${channelId}`, {
+      method: "POST",
+      headers: AUTH,
+      body: JSON.stringify({ name: `MiniApp ${suffix}` }),
+    });
+    expect(created.status).toBe(201);
+    const flow = await created.json() as { id: string; channel_id: string };
+    try {
+      expect(flow.channel_id).toBe(channelId);
+      const defaultList = await (await SELF.fetch("https://x.com/api/flows", {
+        headers: AUTH,
+      })).json() as { items: Array<{ id: string }> };
+      expect(defaultList.items.map((item) => item.id)).not.toContain(flow.id);
+      const selectedList = await (await SELF.fetch(
+        `https://x.com/api/flows?channelId=${channelId}`,
+        { headers: AUTH },
+      )).json() as { items: Array<{ id: string }> };
+      expect(selectedList.items.map((item) => item.id)).toContain(flow.id);
+      await env.DB.prepare(
+        "UPDATE flows SET meta_id=?2,meta_status='DRAFT',synced_revision=local_revision WHERE id=?1",
+      ).bind(flow.id, `91${suffix}`).run();
+      const fetchMock = vi.fn(async (url: string | URL) => {
+        expect(String(url)).toContain(`/${phoneNumberId}/messages`);
+        return Response.json({ messages: [{ id: `wamid.${suffix}` }] });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const sent = await SELF.fetch(`https://x.com/api/flows/${flow.id}/send`, {
+        method: "POST",
+        headers: AUTH,
+        body: JSON.stringify({
+          to: "+5511999999999",
+          body: "Abra o formulário",
+          ctaText: "Abrir",
+          mode: "draft",
+        }),
+      });
+      expect(sent.status).toBe(200);
+      expect(await sent.json()).toMatchObject({ ok: true, messageId: `wamid.${suffix}` });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM flows WHERE id=?1").bind(flow.id),
+        env.DB.prepare("DELETE FROM whatsapp_channels WHERE id IN (?1,?2)")
+          .bind(channelId, otherChannelId),
+        env.DB.prepare("DELETE FROM whatsapp_accounts WHERE id IN (?1,?2)")
+          .bind(accountId, otherAccountId),
+      ]);
+    }
+  });
+
   it("provisiona os campos personalizados semânticos usados pelo mapeamento do MiniApp", async () => {
     const template = FLOW_TEMPLATES.find((item) => item.key === "feedback_v1")!;
     const created = await SELF.fetch("https://x.com/api/flows", {
@@ -159,8 +250,84 @@ describe("MiniApps e formulários", () => {
       "messages", "flows", "account_update", "template_category_update",
       "phone_number_quality_update", "business_capability_update",
       "message_template_quality_update", "business_username_updates",
+      "history", "smb_app_state_sync", "smb_message_echoes",
     ]));
     expect(String(subscription[1].headers)).not.toContain("dev-meta-secret");
+  });
+
+  it("restaura os overrides da WABA e do número usando a URL configurada do ambiente", async () => {
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO settings(key,value)VALUES('whatsapp_phone_id','11111') ON CONFLICT(key) DO UPDATE SET value='11111'",
+      ),
+      env.DB.prepare(
+        "INSERT INTO settings(key,value)VALUES('whatsapp_waba_id','22222') ON CONFLICT(key) DO UPDATE SET value='22222'",
+      ),
+    ]);
+    const replies = [
+      { success: true },
+      { success: true },
+      {
+        id: "11111",
+        status: "CONNECTED",
+        platform_type: "CLOUD_API",
+        account_mode: "LIVE",
+        quality_rating: "GREEN",
+        throughput: { level: "STANDARD" },
+        code_verification_status: "VERIFIED",
+        whatsapp_business_manager_messaging_limit: "TIER_100K",
+        webhook_configuration: {
+          override_callback_uri: "https://worker.example/webhook",
+          application: "123456789",
+        },
+      },
+      { id: "22222" },
+      { data: [{ id: "11111" }] },
+      { data: [{ whatsapp_business_api_data: { id: "123456789" } }] },
+      {
+        data: {
+          is_valid: true,
+          app_id: "123456789",
+          type: "SYSTEM_USER",
+          scopes: ["whatsapp_business_management", "whatsapp_business_messaging"],
+        },
+      },
+      {
+        data: [{
+          object: "whatsapp_business_account",
+          active: true,
+          callback_url: "https://worker.example/webhook",
+          fields: ["messages", "flows"],
+        }],
+      },
+    ];
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify(replies[fetchMock.mock.calls.length - 1]),
+      { status: 200 },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await SELF.fetch("https://x.com/api/flows/meta/webhook-subscription", {
+      method: "POST",
+      headers: AUTH,
+      body: JSON.stringify({ qaCallbackScope: "overrides" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      callbackUrl: "https://worker.example/webhook",
+      qaCallbackTarget: null,
+      qaCallbackScope: "overrides",
+    });
+    const wabaOverride = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const phoneOverride = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(wabaOverride[0]).toBe(
+      "https://graph.facebook.com/v25.0/22222/subscribed_apps",
+    );
+    expect(phoneOverride[0]).toBe(
+      "https://graph.facebook.com/v25.0/11111",
+    );
   });
   it("converte IDs locais em Flow JSON válido e mantém a navegação", () => {
     expect(
@@ -1066,7 +1233,11 @@ describe("MiniApps e formulários", () => {
       error: "nenhum rascunho selecionado",
     });
 
-    await env.DB.prepare("DELETE FROM settings WHERE key IN ('whatsapp_phone_id','whatsapp_waba_id')").run();
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM whatsapp_channels'),
+      env.DB.prepare('DELETE FROM whatsapp_accounts'),
+      env.DB.prepare("DELETE FROM settings WHERE key IN ('whatsapp_phone_id','whatsapp_waba_id')"),
+    ]);
 
     const sync = await SELF.fetch(
       `https://x.com/api/template-projects/${project.id}/sync`,
@@ -1074,7 +1245,7 @@ describe("MiniApps e formulários", () => {
     );
     expect(sync.status).toBe(400);
     expect(await sync.json()).toEqual({
-      error: "credenciais Meta não configuradas",
+      error: "credenciais Meta não configuradas para o canal do projeto",
     });
   });
   it("exporta submissões de Forms junto com MiniApps", async () => {

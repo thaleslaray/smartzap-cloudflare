@@ -38,19 +38,20 @@ function chunk<T>(items: T[], size: number) {
 }
 
 export function conversionReconciliationDb(db: D1Database) {
-  const latestRun = () => db.prepare(
+  const latestRun = (accountId: string) => db.prepare(
     `SELECT * FROM conversion_reconciliation_runs
-     ORDER BY started_at DESC,rowid DESC LIMIT 1`,
-  ).first<ReconciliationRun>();
-  const latestSuccessfulRun = () => db.prepare(
+     WHERE account_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1`,
+  ).bind(accountId).first<ReconciliationRun>();
+  const latestSuccessfulRun = (accountId: string) => db.prepare(
     `SELECT * FROM conversion_reconciliation_runs
-     WHERE status='succeeded'
+     WHERE status='succeeded' AND account_id=?1
      ORDER BY completed_at DESC,rowid DESC LIMIT 1`,
-  ).first<ReconciliationRun>();
+  ).bind(accountId).first<ReconciliationRun>();
 
   return {
     async beginRun(input: {
       trigger: ReconciliationTrigger;
+      accountId: string;
       graphVersion: string | null;
       adAccountId: string | null;
       datasetId: string | null;
@@ -61,8 +62,8 @@ export function conversionReconciliationDb(db: D1Database) {
       await db.prepare(
         `INSERT INTO conversion_reconciliation_runs
          (id,status,trigger_source,graph_version,ad_account_id,dataset_id,
-          scope_start,scope_end,dataset_quality_status,dataset_quality_detail)
-         VALUES (?1,'running',?2,?3,?4,?5,?6,?7,'not_applicable',?8)`,
+          scope_start,scope_end,dataset_quality_status,dataset_quality_detail,account_id)
+         VALUES (?1,'running',?2,?3,?4,?5,?6,?7,'not_applicable',?8,?9)`,
       ).bind(
         id,
         input.trigger,
@@ -72,6 +73,7 @@ export function conversionReconciliationDb(db: D1Database) {
         input.since,
         input.until,
         DATASET_QUALITY_DETAIL,
+        input.accountId,
       ).run();
       return id;
     },
@@ -139,12 +141,12 @@ export function conversionReconciliationDb(db: D1Database) {
 
     latestSuccessfulRun,
 
-    async summary(days: 7 | 30 | 90) {
+    async summary(days: 7 | 30 | 90, accountId: string, wabaId: string) {
       const sinceEpoch = Math.floor(Date.now() / 1000) - days * 86400;
       const sinceDay = new Date(sinceEpoch * 1000).toISOString().slice(0, 10);
       const [lastRun, lastSuccessfulRun] = await Promise.all([
-        latestRun(),
-        latestSuccessfulRun(),
+        latestRun(accountId),
+        latestSuccessfulRun(accountId),
       ]);
       const snapshotRunId = lastSuccessfulRun?.id ?? "__none__";
       const [providerTotals, providerAds, localAttributions, localEvents] = await Promise.all([
@@ -191,9 +193,9 @@ export function conversionReconciliationDb(db: D1Database) {
                   MIN(occurred_at) AS first_at,MAX(occurred_at) AS last_at
            FROM conversation_attributions
            WHERE source_type='ad' AND source_id GLOB '[0-9]*'
-             AND occurred_at>=?1
+             AND occurred_at>=?1 AND waba_id=?2
            GROUP BY source_id`,
-        ).bind(sinceEpoch).all(),
+        ).bind(sinceEpoch, wabaId).all(),
         db.prepare(
           `SELECT a.source_id AS ad_id,e.event_name,
                   COUNT(*) AS recorded,
@@ -206,9 +208,9 @@ export function conversionReconciliationDb(db: D1Database) {
            JOIN conversation_attributions a ON a.id=e.attribution_id
            WHERE e.event_time>=?1 AND e.lifecycle_status='active'
              AND o.status<>'cancelled' AND a.source_type='ad'
-             AND a.source_id GLOB '[0-9]*'
+             AND a.source_id GLOB '[0-9]*' AND a.waba_id=?2
            GROUP BY a.source_id,e.event_name`,
-        ).bind(sinceEpoch).all(),
+        ).bind(sinceEpoch, wabaId).all(),
       ]);
       return {
         days,

@@ -38,7 +38,7 @@ describe("whatsappClient.sendTemplate", () => {
       messageStatus: "held_for_quality_assessment",
     });
     const call = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    expect(call[0]).toBe("https://graph.facebook.com/v25.0/111/messages");
+    expect(call[0]).toBe("https://graph.facebook.com/v26.0/111/messages");
     expect(JSON.parse(String(call[1]?.body))).toMatchObject({
       recipient_type: "individual",
     });
@@ -75,6 +75,41 @@ describe("whatsappClient.sendTemplate", () => {
       retryAfterSeconds: 30,
       ambiguous: false,
     });
+  });
+
+  it("traduz o erro opaco 135000 da Meta em orientação acionável", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 135000,
+              type: "OAuthException",
+              error_data: { details: "Generic user error" },
+              fbtrace_id: "TRACE_GENERIC",
+            },
+          }),
+          { status: 400 },
+        ),
+      ),
+    );
+
+    const result = await whatsappClient({ token: "t", phoneId: "111" }).sendTemplate(
+      "+5511999990001",
+      { name: "hello_world", language: "en_US" },
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 135000,
+      httpStatus: 400,
+      ambiguous: false,
+      fbtraceId: "TRACE_GENERIC",
+    });
+    expect(result.ok ? "" : result.detail).toContain("não informou a causa");
+    expect(result.ok ? "" : result.detail).toContain("mais de um template aprovado");
+    expect(result.ok ? "" : result.detail).not.toContain("Generic user error");
   });
 
   it("timeout e 5xx não estruturado viram resultado ambíguo, sem exception para retry cego", async () => {
@@ -195,7 +230,7 @@ describe("whatsappClient mídia e interativos", () => {
       contentType: "image/png",
       filename: "foto.png",
     })).resolves.toEqual({ id: "987654321" });
-    expect(fetchMock.mock.calls[0][0]).toBe("https://graph.facebook.com/v25.0/111/media");
+    expect(fetchMock.mock.calls[0][0]).toBe("https://graph.facebook.com/v26.0/111/media");
   });
 
   it("rejeita upload vazio, excessivo e MIME perigoso antes da rede", async () => {
@@ -534,7 +569,7 @@ describe("whatsappClient.fetchTemplates/checkOperational", () => {
     expect(result.error).toContain("app configurado");
   });
 
-  it("aceita código temporário EXPIRED quando o número continua CONNECTED/LIVE", async () => {
+  it("aceita EXPIRED em CONNECTED/LIVE com override próprio, preservando o callback compartilhado", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
@@ -572,7 +607,7 @@ describe("whatsappClient.fetchTemplates/checkOperational", () => {
               data: [
                 {
                   whatsapp_business_api_data: { id: "app-1" },
-                  override_callback_uri: "https://worker.example/webhook",
+                  override_callback_uri: "https://shared.example/webhook",
                 },
               ],
             }),
@@ -592,7 +627,8 @@ describe("whatsappClient.fetchTemplates/checkOperational", () => {
               quality_rating: "GREEN",
               code_verification_status: "EXPIRED",
               webhook_configuration: {
-                whatsapp_business_account: "https://worker.example/webhook",
+                phone_number: "https://worker.example/webhook",
+                whatsapp_business_account: "https://shared.example/webhook",
               },
             }),
             { status: 200 },
@@ -610,7 +646,25 @@ describe("whatsappClient.fetchTemplates/checkOperational", () => {
         callbackUrl: "https://worker.example/webhook",
         graphVersion: "v25.0",
       }),
-    ).resolves.toMatchObject({ ok: true });
+    ).resolves.toMatchObject({
+      ok: true,
+      health: { webhookCallbackMatches: false, effectiveWebhookCallbackMatches: true },
+    });
+    await expect(
+      probeMeta({
+        token: "t",
+        phoneId: "111",
+        wabaId: "222",
+        appId: "app-1",
+        appSecret: "secret",
+        callbackUrl: "https://worker.example/webhook",
+        graphVersion: "v25.0",
+        connectionMode: "coexistence",
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: "O app não possui os eventos obrigatórios da Coexistência: history, smb_app_state_sync, smb_message_echoes.",
+    });
   });
 
   it("bloqueia token emitido para outro app", async () => {

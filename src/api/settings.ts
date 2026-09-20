@@ -2,14 +2,58 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { settingsDb } from "../db/settings";
 import { contactsDb } from "../db/contacts";
-import { getCredentials, getMetaSecrets } from "../whatsapp/credentials";
+import {
+  getCredentials,
+  getCredentialsForChannelId,
+  getMetaSecrets,
+} from "../whatsapp/credentials";
+import { whatsappChannelsDb } from "../db/whatsapp-channels";
 import { whatsappClient } from "../whatsapp/client";
 import { templatesDb } from "../db/templates";
 import { probeMeta } from "../whatsapp/health";
 import { pilotConfiguration, pilotRunConfiguration } from "../domain/pilot";
-import { aiConfiguration } from "../ai/drafts";
+import {
+  homologationCapabilityExecution,
+  probeAvailableAiModel,
+  probeGroundedAiModel,
+  selectedAiExecution,
+} from "../ai/selected-binding";
+import {
+  codexHubConfigured,
+  disconnectCodexHub,
+  listCodexHubModels,
+  readCodexHubLogin,
+  readCodexHubStatus,
+  startCodexHubLogin,
+} from "../ai/adapters/codex-hub";
 import { readJsonBody } from "./body";
-import { SMARTZAP_REQUIRED_META_WEBHOOK_FIELDS } from "../whatsapp/flows";
+import {
+  SMARTZAP_COEXISTENCE_WEBHOOK_FIELDS,
+  SMARTZAP_REQUIRED_META_WEBHOOK_FIELDS,
+} from "../whatsapp/flows";
+import {
+  AiModelSelectionUnavailableError,
+  aiModelsDb,
+  supportsGlobalAiSelection,
+} from "../db/ai-models";
+import {
+  aiCapabilityHomologationReportSchema,
+  aiHomologationReportSchema,
+  smartZapAiRequestSchema,
+} from "../ai/contract";
+import { hasValidQaMutationCredential } from "../middleware/auth";
+import {
+  externalProviderForModel,
+  providerCredentialStatuses,
+} from "../ai/provider-credentials";
+import {
+  extractKnowledgeSources,
+  knowledgeIndexConfig,
+  knowledgeSearchHealth,
+  extractPdfText,
+  normalizeKnowledgeText,
+  searchKnowledge,
+} from "../knowledge/service";
 
 // Schema por campo: throttle_mps é numérico com teto (string livre viraria NaN
 // e desativaria o throttle no workflow). IDs vazios permitem desconectar uma
@@ -47,6 +91,63 @@ const AiCenterSchema = z.object({
   flowFormTemplate: z.string().max(12_000),
   generateFlowForm: z.boolean(),
 }).strict();
+const AiModelSelectionSchema = z.object({
+  primaryModelKey: z.string().trim().min(1).max(200),
+  fallbackModelKey: z.string().trim().min(1).max(200).nullable(),
+  reasoningEffort: z.enum(["low", "medium", "high"]).default("low"),
+  executionBackend: z.enum(["codex_hub", "openai_byok"]).default("openai_byok"),
+}).strict();
+const CodexLoginStatusSchema = z.object({
+  loginId: z.string().trim().min(1).max(200),
+}).strict();
+
+type CodexHubModelList = {
+  models: Array<{
+    id: string;
+    name: string;
+    default: boolean;
+    defaultReasoningEffort: string | null;
+    supportedReasoningEfforts: string[];
+  }>;
+};
+
+function codexModelId(modelId: string): string {
+  return modelId.replace(/^openai\//, "");
+}
+
+async function availableCodexModelIds(env: Env): Promise<Set<string> | null> {
+  if (!codexHubConfigured(env)) return null;
+  try {
+    const result = await listCodexHubModels<CodexHubModelList>(env);
+    return new Set(result.models.map((model) => model.id));
+  } catch {
+    return null;
+  }
+}
+const AiModelProbeSchema = z.object({
+  modelKey: z.string().trim().min(1).max(200),
+}).strict();
+
+const reasoningOperationalScenario = {
+  low: {
+    prompt: "Encontre o menor inteiro positivo n tal que n deixa resto 3 na divisão por 7, resto 5 na divisão por 11 e resto 8 na divisão por 13. Responda somente com o número.",
+    expected: "346",
+  },
+  medium: {
+    // Explicita os sete pontos por eixo. "Grade 6 por 6" também pode ser
+    // interpretada como seis células por eixo, o que muda o total de caminhos
+    // e tornava este teste não determinístico entre modelos.
+    prompt: "No reticulado de pontos com coordenadas inteiras de (0,0) até (6,6), conte os caminhos mínimos de (0,0) até (6,6), movendo a cada passo somente uma unidade para a direita ou uma unidade para baixo, que não passam pelo ponto (3,3). Responda somente com o número.",
+    expected: "524",
+  },
+  high: {
+    // Mantém exatamente o cenário REASON-05 já aprovado no contrato. A versão
+    // anterior desta pergunta tinha equações inconsistentes e não possuía
+    // solução inteira, embora esperasse 385.
+    prompt: "Encontre o número de três algarismos ABC. Os algarismos são distintos, A+B+C=16, o número é divisível por 7 e inverter os algarismos aumenta o número em 198. Responda somente com o número.",
+    expected: "385",
+  },
+} as const;
 const AI_CENTER_DEFAULTS = {
   strategyMarketing: "Crie mensagens de marketing claras e persuasivas, usando somente os fatos fornecidos. Não invente ofertas, preços ou prazos.",
   strategyUtility: "Crie avisos transacionais objetivos, sem linguagem promocional, urgência artificial ou incentivo de compra.",
@@ -205,6 +306,405 @@ async function inboxSettings(db: D1Database) {
 }
 
 export const settingsRoutes = new Hono<{ Bindings: Env }>()
+  .get("/codex-hub", async (c) => {
+    if (!codexHubConfigured(c.env)) return c.json({ configured: false as const, status: "not_installed" as const });
+    try {
+      return c.json({ configured: true as const, ...(await readCodexHubStatus(c.env)) });
+    } catch {
+      return c.json({ configured: true as const, status: "degraded" as const }, 503);
+    }
+  })
+  .post("/codex-hub/login", async (c) => {
+    if (!codexHubConfigured(c.env)) return c.json({ error: "EA Codex Hub não está instalado neste app" }, 409);
+    return c.json(await startCodexHubLogin(c.env));
+  })
+  .post("/codex-hub/login/status", async (c) => {
+    const raw = await readJsonBody(c, 2_048);
+    if (!raw.ok) return c.json({ error: raw.error }, raw.status);
+    const body = CodexLoginStatusSchema.safeParse(raw.value);
+    if (!body.success) return c.json({ error: "autorização Codex inválida" }, 400);
+    return c.json(await readCodexHubLogin(c.env, body.data.loginId));
+  })
+  .post("/codex-hub/models", async (c) => {
+    if (!codexHubConfigured(c.env)) return c.json({ error: "EA Codex Hub não está instalado neste app" }, 409);
+    return c.json(await listCodexHubModels(c.env));
+  })
+  .delete("/codex-hub", async (c) => {
+    if (!codexHubConfigured(c.env)) return c.json({ error: "EA Codex Hub não está instalado neste app" }, 409);
+    return c.json(await disconnectCodexHub(c.env));
+  })
+  .get("/ai-models", async (c) => {
+    const models = aiModelsDb(c.env.DB);
+    const [available, selection, providerStatuses, codexModelIds] = await Promise.all([
+      models.list(),
+      models.selectionState(),
+      providerCredentialStatuses(c.env),
+      availableCodexModelIds(c.env),
+    ]);
+    const configuredProviders = new Set(
+      providerStatuses.filter((status) => status.configured).map((status) => status.provider),
+    );
+    const hubAvailable = codexHubConfigured(c.env);
+    const executionBackend = selection.executionBackend;
+    const transportConfigured = hubAvailable || configuredProviders.has("openai");
+    const homologated = available.filter((model) => model.provider === "openai"
+      && supportsGlobalAiSelection(model)
+      && transportConfigured);
+    return c.json({
+      models: homologated,
+      codexModelKeys: codexModelIds
+        ? homologated.filter((model) => codexModelIds.has(codexModelId(model.modelId))).map((model) => model.key)
+        : [],
+      codexCatalogStatus: !hubAvailable ? "not_installed" as const
+        : codexModelIds ? "available" as const
+          : "unavailable" as const,
+      selection: {
+        primaryModelKey: selection.primaryModelKey,
+        fallbackModelKey: selection.fallbackModelKey,
+        reasoningEffort: selection.reasoningEffort,
+        executionBackend,
+      },
+      alerts: selection.alerts,
+      gateway: {
+        id: c.env.AI_GATEWAY_ID || "smartzap",
+        transport: executionBackend,
+        externalProvidersConfigured: configuredProviders.has("openai"),
+        codexHubConfigured: hubAvailable,
+        billingMode: executionBackend === "codex_hub" ? "chatgpt_subscription" as const : "byok" as const,
+        requiresProviderKeys: executionBackend !== "codex_hub",
+      },
+    });
+  })
+  .put("/ai-models/selection", async (c) => {
+    const raw = await readJsonBody(c, 4_096);
+    if (!raw.ok) return c.json({ error: raw.error }, raw.status);
+    const body = AiModelSelectionSchema.safeParse(raw.value);
+    if (!body.success) return c.json({ error: "seleção de modelos inválida" }, 400);
+    {
+      const [catalog, statuses, codexModelIds] = await Promise.all([
+        aiModelsDb(c.env.DB).list(),
+        providerCredentialStatuses(c.env),
+        body.data.executionBackend === "codex_hub"
+          ? availableCodexModelIds(c.env)
+          : Promise.resolve(null),
+      ]);
+      const configured = new Set(statuses.filter((status) => status.configured).map((status) => status.provider));
+      const requested = [body.data.primaryModelKey, body.data.fallbackModelKey]
+        .filter((key): key is string => Boolean(key));
+      const incompatible = requested.some((key) => {
+        const model = catalog.find((candidate) => candidate.key === key);
+        const provider = model ? externalProviderForModel(model) : null;
+        return provider !== "openai" || (body.data.executionBackend === "openai_byok" && !configured.has("openai"));
+      });
+      if (incompatible)
+        return c.json({ error: "adicione e valide sua chave OpenAI antes de selecionar o modelo" }, 409);
+      if (body.data.executionBackend === "codex_hub" && !codexHubConfigured(c.env))
+        return c.json({ error: "o EA Codex Hub não está instalado neste app" }, 409);
+      if (body.data.executionBackend === "codex_hub" && !codexModelIds)
+        return c.json({ error: "conecte sua assinatura ChatGPT antes de escolher um modelo do Codex" }, 409);
+      if (body.data.executionBackend === "codex_hub") {
+        const unavailableInCodex = requested.some((key) => {
+          const model = catalog.find((candidate) => candidate.key === key);
+          return !model || !codexModelIds!.has(codexModelId(model.modelId));
+        });
+        if (unavailableInCodex)
+          return c.json({ error: "escolha um modelo homologado que esteja disponível na sua assinatura ChatGPT" }, 409);
+      }
+    }
+    const updated = await aiModelsDb(c.env.DB).setSelection(
+      body.data.primaryModelKey,
+      body.data.fallbackModelKey,
+      body.data.reasoningEffort,
+      body.data.executionBackend,
+    );
+    if (!updated)
+      return c.json({ error: "selecione somente modelos homologados e distintos" }, 409);
+    return c.json(body.data);
+  })
+  .get("/ai-models/homologation", async (c) => {
+    if (!(await hasValidQaMutationCredential(c))) return c.notFound();
+    const store = aiModelsDb(c.env.DB);
+    const [models, capabilities] = await Promise.all([
+      store.list(true),
+      store.listCapabilityHomologations(),
+    ]);
+    return c.json({
+      contractVersion: models[0]?.contractVersion ?? "smartzap-ai-contract/v1",
+      models,
+      capabilities,
+    });
+  })
+  .post("/ai-models/homologation", async (c) => {
+    if (!(await hasValidQaMutationCredential(c))) return c.notFound();
+    const raw = await readJsonBody(c, 16_384);
+    if (!raw.ok) return c.json({ error: raw.error }, raw.status);
+    const body = z.object({ report: aiHomologationReportSchema }).strict()
+      .safeParse(raw.value);
+    if (!body.success)
+      return c.json({ error: "relatório de homologação inválido" }, 400);
+    try {
+      const id = crypto.randomUUID();
+      const models = aiModelsDb(c.env.DB);
+      await models.recordHomologation(id, body.data.report);
+      return c.json({ id, model: await models.get(body.data.report.modelKey) }, 201);
+    } catch (error) {
+      return c.json({
+        error: error instanceof Error ? error.message : "homologação rejeitada",
+      }, 409);
+    }
+  })
+  .post("/ai-models/capability-run", async (c) => {
+    if (!(await hasValidQaMutationCredential(c))) return c.notFound();
+    const raw = await readJsonBody(c, 128_000);
+    if (!raw.ok) return c.json({ error: raw.error }, raw.status);
+    const body = z.object({ request: smartZapAiRequestSchema }).strict()
+      .safeParse(raw.value);
+    if (!body.success)
+      return c.json({ error: "requisição de capacidade inválida" }, 400);
+    try {
+      const result = await homologationCapabilityExecution(
+        c.env,
+        body.data.request.modelKey,
+        body.data.request,
+      );
+      return c.json({ result });
+    } catch (error) {
+      return c.json({
+        error: error instanceof Error ? error.message : "execução rejeitada",
+      }, 409);
+    }
+  })
+  .post("/ai-models/capability-homologation", async (c) => {
+    if (!(await hasValidQaMutationCredential(c))) return c.notFound();
+    const raw = await readJsonBody(c, 32_768);
+    if (!raw.ok) return c.json({ error: raw.error }, raw.status);
+    const body = z.object({ report: aiCapabilityHomologationReportSchema }).strict()
+      .safeParse(raw.value);
+    if (!body.success)
+      return c.json({ error: "relatório de capacidade inválido" }, 400);
+    try {
+      const id = crypto.randomUUID();
+      const store = aiModelsDb(c.env.DB);
+      await store.recordCapabilityHomologation(id, body.data.report);
+      return c.json({
+        id,
+        model: await store.get(body.data.report.modelKey),
+        capabilities: await store.listCapabilityHomologations(
+          body.data.report.modelKey,
+        ),
+      }, 201);
+    } catch (error) {
+      return c.json({
+        error: error instanceof Error ? error.message : "homologação rejeitada",
+      }, 409);
+    }
+  })
+  .post("/ai-models/test", async (c) => {
+    const raw = await readJsonBody(c, 4_096);
+    if (!raw.ok) return c.json({ error: raw.error }, raw.status);
+    const body = AiModelProbeSchema.safeParse(raw.value);
+    if (!body.success) return c.json({ error: "modelo inválido" }, 400);
+    try {
+      const result = await probeAvailableAiModel(c.env, body.data.modelKey);
+      if (result.status === "error")
+        return c.json({
+          ok: false,
+          modelKey: body.data.modelKey,
+          provider: result.provider,
+          error: result.error.code === "timeout"
+            ? "o modelo excedeu o tempo limite do teste"
+            : result.error.code === "rate_limit"
+              ? "o provedor limitou temporariamente o teste"
+              : result.error.code === "quota"
+                ? "o provedor recusou o teste por falta de saldo ou cota"
+                : result.error.code === "authentication"
+                  ? "o provedor recusou as credenciais configuradas"
+                  : "o provedor não devolveu uma resposta válida para o teste",
+          errorCode: result.error.code,
+          retryable: result.error.retryable,
+        }, 502);
+      return c.json({
+        ok: true,
+        modelKey: body.data.modelKey,
+        provider: result.provider,
+        modelId: result.modelId,
+        durationMs: result.durationMs,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "modelo indisponível";
+      return c.json({ error: message }, message.includes("homologados") ? 409 : 503);
+    }
+  })
+  .post("/ai-models/reasoning-test", async (c) => {
+    try {
+      const store = aiModelsDb(c.env.DB);
+      const selection = await store.selectionState();
+      const model = await store.get(selection.primaryModelKey);
+      if (!model || !supportsGlobalAiSelection(model))
+        return c.json({ error: "salve primeiro um modelo homologado" }, 409);
+      if (!model.capabilities.includes("REASONING"))
+        return c.json({ error: "o modelo selecionado não foi homologado para raciocínio" }, 409);
+
+      const effort = selection.reasoningEffort;
+      const scenario = reasoningOperationalScenario[effort];
+      const requestId = crypto.randomUUID();
+      const result = await homologationCapabilityExecution(
+        c.env,
+        model.key,
+        {
+          contractVersion: "smartzap-ai-contract/v1",
+          requestId,
+          idempotencyKey: `reasoning-ui:${requestId}`,
+          profile: "reasoning",
+          modelKey: model.key,
+          messages: [{ role: "user", content: scenario.prompt }],
+          responseFormat: { type: "text" },
+          // O limite inclui os tokens internos de raciocínio. Esforços médio e
+          // alto podem consumir mais de 256 tokens antes da resposta final;
+          // use o mesmo teto já homologado pela matriz de capacidades.
+          maxOutputTokens: 512,
+          deadlineMs: 60_000,
+          reasoning: { effort, exposeSummary: false },
+        },
+      );
+      if (result.status !== "success")
+        return c.json({
+          error: "o provedor não concluiu o teste de raciocínio",
+          errorCode: result.error.code,
+        }, 502);
+      if (result.provider !== model.provider || result.modelId !== model.modelId)
+        return c.json({ error: "o provedor respondeu com um modelo diferente do selecionado" }, 502);
+      if (!result.reasoning?.providerConfirmed)
+        return c.json({ error: "a OpenAI não confirmou raciocínio nativo nesta execução" }, 502);
+      if (result.reasoning.contentExposed)
+        return c.json({ error: "o teste foi interrompido porque conteúdo interno de raciocínio foi exposto" }, 502);
+      const answer = result.output.type === "text" ? result.output.text.trim() : "";
+      if (!new RegExp(`(^|\\D)${scenario.expected}(\\D|$)`).test(answer))
+        return c.json({ error: "o modelo concluiu o teste, mas devolveu uma resposta incorreta" }, 502);
+
+      return c.json({
+        ok: true,
+        provider: result.provider,
+        modelKey: model.key,
+        modelId: result.modelId,
+        effort,
+        providerConfirmed: true,
+        contentExposed: false,
+        durationMs: result.durationMs,
+        usage: result.usage,
+      });
+    } catch (error) {
+      return c.json({
+        error: error instanceof Error ? error.message : "não foi possível executar o teste de raciocínio",
+      }, 503);
+    }
+  })
+  .post("/ai-diagnostics", async (c) => {
+    try {
+      const store = aiModelsDb(c.env.DB);
+      const indexConfig = knowledgeIndexConfig(c.env);
+      const [selection, credentials, knowledge] = await Promise.all([
+        store.selectionState(),
+        providerCredentialStatuses(c.env),
+        knowledgeSearchHealth(c.env.AI_SEARCH, indexConfig),
+      ]);
+      const openAi = credentials.find((item) => item.provider === "openai");
+      if (selection.executionBackend === "openai_byok" && !openAi?.configured)
+        return c.json({
+          ok: false,
+          stage: "openai_key",
+          error: "adicione e valide sua chave OpenAI",
+        }, 409);
+      if (selection.executionBackend === "codex_hub" && !codexHubConfigured(c.env))
+        return c.json({
+          ok: false,
+          stage: "codex_hub",
+          error: "o EA Codex Hub não está instalado neste app",
+        }, 409);
+      if (!selection.primary || selection.primary.provider !== "openai")
+        return c.json({
+          ok: false,
+          stage: "model_selection",
+          error: "selecione um modelo OpenAI homologado",
+        }, 409);
+      if (!knowledge.ready)
+        return c.json({
+          ok: false,
+          stage: "knowledge_search",
+          error: "a base de conhecimento ainda não está pronta",
+          knowledge,
+        }, 503);
+      const knownDocument = await c.env.DB.prepare(
+        `SELECT id,name,r2_key,mime_type FROM knowledge_documents
+         WHERE status='ready' AND deleted_at IS NULL
+           AND (?3=1 OR (ai_search_instance_id=?1 AND ai_search_embedding_model=?2))
+         ORDER BY updated_at DESC,id LIMIT 1`,
+      ).bind(indexConfig.instanceId, indexConfig.embeddingModel, indexConfig.rollbackMode ? 1 : 0)
+        .first<{ id: string; name: string; r2_key: string; mime_type: string }>();
+      if (!knownDocument)
+        return c.json({
+          ok: false,
+          stage: "knowledge_source",
+          error: "adicione e indexe ao menos um documento antes do teste completo",
+          knowledge,
+        }, 409);
+      const storedSource = await c.env.MEDIA.get(knownDocument.r2_key);
+      if (!storedSource)
+        return c.json({ ok: false, stage: "knowledge_source", error: "arquivo-fonte não está mais disponível", knowledge }, 409);
+      // O índice contém o texto da fonte; o nome do arquivo não é uma consulta
+      // de conteúdo confiável, especialmente para nomes técnicos de auditoria.
+      const sourceText = knownDocument.mime_type === "application/pdf"
+        ? await extractPdfText(await storedSource.arrayBuffer())
+        : normalizeKnowledgeText(knownDocument.mime_type, await storedSource.text());
+      const retrieval = await searchKnowledge(c.env.AI_SEARCH, sourceText.slice(0, 500), {
+        documentIds: [knownDocument.id],
+        maxResults: 1,
+        scoreThreshold: 0,
+        indexConfig,
+      });
+      const sources = extractKnowledgeSources(retrieval);
+      if (sources.length === 0)
+        return c.json({
+          ok: false,
+          stage: "knowledge_retrieval",
+          error: "o AI Search não recuperou a fonte conhecida",
+          knowledge,
+        }, 502);
+      const result = await probeGroundedAiModel(c.env, selection.primary.key, sources);
+      if (result.status === "error")
+        return c.json({
+          ok: false,
+          stage: "generation",
+          error: result.error.code,
+          retryable: result.error.retryable,
+          gateway: c.env.AI_GATEWAY_ID || "smartzap",
+          model: selection.primary.modelId,
+          knowledge,
+        }, 502);
+      return c.json({
+        ok: true,
+        gateway: selection.executionBackend === "codex_hub"
+          ? "ea-codex-hub"
+          : c.env.AI_GATEWAY_ID || "smartzap",
+        transport: selection.executionBackend,
+        model: selection.primary.modelId,
+        durationMs: result.durationMs,
+        credentialFingerprint: selection.executionBackend === "openai_byok"
+          ? openAi?.fingerprint ?? null
+          : null,
+        source: { found: true, documentName: knownDocument.name },
+        knowledge,
+      });
+    } catch (error) {
+      return c.json({
+        ok: false,
+        stage: "configuration",
+        error: error instanceof AiModelSelectionUnavailableError
+          ? error.issue
+          : "não foi possível concluir o diagnóstico",
+      }, 503);
+    }
+  })
   .get("/ai-center", async (c) => {
     const settings = settingsDb(c.env.DB);
     const stored = await settings.get("ai_center_config");
@@ -341,6 +841,7 @@ export const settingsRoutes = new Hono<{ Bindings: Env }>()
     });
   })
   .get("/health", async (c) => {
+    const indexConfig = knowledgeIndexConfig(c.env);
     let databaseOk = false;
     try {
       databaseOk =
@@ -349,13 +850,22 @@ export const settingsRoutes = new Hono<{ Bindings: Env }>()
     } catch {
       /* reporta false abaixo */
     }
-    const credentials = await getCredentials(c.env).catch(() => null);
+    const requestedChannelId = c.req.query("channelId")?.trim() || null;
+    const selectedChannel = requestedChannelId
+      ? await whatsappChannelsDb(c.env.DB).getById(requestedChannelId)
+      : null;
+    if (requestedChannelId && !selectedChannel)
+      return c.json({ error: "canal não encontrado" }, 404);
+    const credentials = await (selectedChannel
+      ? getCredentialsForChannelId(c.env, selectedChannel.id)
+      : getCredentials(c.env)).catch(() => null);
     const metaConfigured = Boolean(credentials?.token && credentials.phoneId);
     const approvedTemplates = credentials?.wabaId
       ? ((
           await c.env.DB.prepare(
-            "SELECT COUNT(*) AS n FROM templates WHERE status = 'APPROVED'",
-          ).first<{ n: number }>()
+            `SELECT COUNT(*) AS n FROM templates
+             WHERE status='APPROVED' AND (?1 IS NULL OR account_id=?1)`,
+          ).bind(credentials.accountId).first<{ n: number }>()
         )?.n ?? 0)
       : 0;
     const templatesConfigured = Boolean(
@@ -367,8 +877,17 @@ export const settingsRoutes = new Hono<{ Bindings: Env }>()
     const webhookSecretsConfigured = Boolean(
       metaSecrets?.appSecret && metaSecrets.verifyToken,
     );
+    const hasCoexistenceChannel = selectedChannel
+      ? selectedChannel.connectionMode === "coexistence"
+      : Boolean((await c.env.DB.prepare(
+          "SELECT 1 AS found FROM whatsapp_channels WHERE connection_mode='coexistence' AND status<>'offboarded' LIMIT 1",
+        ).first<{ found: number }>())?.found);
+    const requiredWebhookFields = [
+      ...SMARTZAP_REQUIRED_META_WEBHOOK_FIELDS,
+      ...(hasCoexistenceChannel ? SMARTZAP_COEXISTENCE_WEBHOOK_FIELDS : []),
+    ];
     const appWebhookMissingFields = metaProbe?.health
-      ? SMARTZAP_REQUIRED_META_WEBHOOK_FIELDS.filter(
+      ? requiredWebhookFields.filter(
           (field) => !metaProbe.health!.appWebhookFields.includes(field),
         )
       : null;
@@ -381,21 +900,56 @@ export const settingsRoutes = new Hono<{ Bindings: Env }>()
       !turnstileEnabled ||
       Boolean(c.env.TURNSTILE_SECRET && c.env.TURNSTILE_SITE_KEY);
     const pilot = pilotConfiguration(c.env);
-    const ai = aiConfiguration(c.env);
-    const [knowledgeCounts, agentCounts, aiGlobalSetting] = await Promise.all([
+    const aiEnabled = c.env.AI_ENABLED === "true";
+    const ai = await selectedAiExecution(c.env)
+      .then(({ config }) => ({
+        enabled: config.enabled,
+        configured: config.configured,
+        ready: config.ready,
+        model: config.model as string | null,
+        status: !config.enabled
+          ? "disabled" as const
+          : config.ready
+            ? "ready" as const
+            : "not_configured" as const,
+        reason: null,
+      }))
+      .catch((error: unknown) => {
+        if (!(error instanceof AiModelSelectionUnavailableError)) throw error;
+        return {
+          enabled: aiEnabled,
+          configured: false,
+          ready: false,
+          model: null,
+          status: aiEnabled ? "selection_required" as const : "disabled" as const,
+          reason: error.issue,
+        };
+      });
+    const [knowledgeCounts, agentCounts, aiGlobalSetting, knowledgeSearch] = await Promise.all([
       c.env.DB.prepare(
         `SELECT COUNT(*) AS total,
-                SUM(CASE WHEN status='ready' THEN 1 ELSE 0 END) AS ready,
+                SUM(CASE WHEN status='ready'
+                          AND (?3=1 OR (ai_search_instance_id=?1
+                          AND ai_search_embedding_model=?2))
+                         THEN 1 ELSE 0 END) AS ready,
                 SUM(CASE WHEN status='indexing' THEN 1 ELSE 0 END) AS indexing,
-                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed
+                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+                MAX(updated_at) AS last_updated_at
          FROM knowledge_documents WHERE status<>'deleted'`,
-      ).first<{ total: number; ready: number | null; indexing: number | null; failed: number | null }>(),
+      ).bind(indexConfig.instanceId, indexConfig.embeddingModel, indexConfig.rollbackMode ? 1 : 0).first<{
+        total: number;
+        ready: number | null;
+        indexing: number | null;
+        failed: number | null;
+        last_updated_at: string | null;
+      }>(),
       c.env.DB.prepare(
         `SELECT COUNT(*) AS total,
                 SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active
          FROM ai_agents`,
       ).first<{ total: number; active: number | null }>(),
       settingsDb(c.env.DB).get("ai_global_enabled"),
+      knowledgeSearchHealth(c.env.AI_SEARCH, indexConfig),
     ]);
     const pilotRun = await pilotRunConfiguration(c.env.DB).catch(() => ({
       active: false,
@@ -485,13 +1039,21 @@ export const settingsRoutes = new Hono<{ Bindings: Env }>()
         configured: ai.configured,
         ready: ai.ready,
         model: ai.model,
+        status: ai.status,
+        reason: ai.reason,
       },
       knowledge: {
-        searchConfigured: Boolean(c.env.AI_SEARCH),
+        searchConfigured: knowledgeSearch.configured,
+        searchReady: knowledgeSearch.ready,
+        instanceId: knowledgeSearch.instanceId,
+        embeddingModel: knowledgeSearch.embeddingModel,
+        actualEmbeddingModel: knowledgeSearch.actualEmbeddingModel,
+        status: knowledgeSearch.status,
         total: Number(knowledgeCounts?.total ?? 0),
         ready: Number(knowledgeCounts?.ready ?? 0),
         indexing: Number(knowledgeCounts?.indexing ?? 0),
         failed: Number(knowledgeCounts?.failed ?? 0),
+        lastUpdatedAt: knowledgeCounts?.last_updated_at ?? null,
       },
       agents: {
         globalEnabled: aiGlobalSetting === "true",
@@ -517,6 +1079,15 @@ export const settingsRoutes = new Hono<{ Bindings: Env }>()
     const connectionChanged =
       body.data.whatsapp_phone_id !== undefined ||
       body.data.whatsapp_waba_id !== undefined;
+    if (connectionChanged) {
+      const channel = await c.env.DB.prepare(
+        "SELECT id FROM whatsapp_channels WHERE status<>'offboarded' LIMIT 1",
+      ).first<{ id: string }>();
+      if (channel) return c.json({
+        error: "Esta instalação já usa Canais WhatsApp; altere número e WABA pela gestão de canais.",
+        code: "WHATSAPP_CHANNELS_REQUIRED",
+      }, 409);
+    }
     for (const [k, v] of Object.entries(body.data)) {
       if (v === undefined) continue;
       await s.set(k, String(v));
@@ -539,7 +1110,7 @@ export const settingsRoutes = new Hono<{ Bindings: Env }>()
       );
       // replaceFromMeta roda somente depois da resposta completa da Meta;
       // uma falha de rede jamais apaga a cópia local já utilizável.
-      await db.replaceFromMeta(templates);
+      await db.replaceFromMeta(templates, credentials.accountId);
       return c.json({
         ok: true,
         templateSync: { status: "synced", synced: templates.length },

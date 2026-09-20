@@ -1,6 +1,7 @@
 import type { MetaTemplate } from '../whatsapp/client'
 
 export type StoredTemplate = {
+  account_id: string
   name: string
   language: string
   meta_id: string | null
@@ -52,7 +53,7 @@ export function templatesDb(db: D1Database) {
         "DELETE FROM settings WHERE key = 'templates_sync_lock' AND value = ?1"
       ).bind(lockId).run()
     },
-    async replaceFromMeta(templates: MetaTemplate[]): Promise<void> {
+    async replaceFromMeta(templates: MetaTemplate[], accountId = ''): Promise<void> {
       const syncMarker = new Date().toISOString()
 
       for (let offset = 0; offset < templates.length; offset += 50) {
@@ -64,36 +65,41 @@ export function templatesDb(db: D1Database) {
           const qualityDate = typeof quality?.date === 'string' ? quality.date : null
           return db.prepare(
             `INSERT INTO templates
-               (name, language, meta_id, category, status, components, synced_at, quality_score, quality_updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(name, language) DO UPDATE SET meta_id=?3, category=?4, status=?5,
-               components=?6, synced_at=?7, quality_score=?8, quality_updated_at=?9,
-               status_reason=CASE WHEN ?5='APPROVED' THEN NULL ELSE status_reason END,
-               status_detail=CASE WHEN ?5='APPROVED' THEN NULL ELSE status_detail END,
-               status_recommendation=CASE WHEN ?5='APPROVED' THEN NULL ELSE status_recommendation END`
-          ).bind(t.name, t.language, t.id ?? null, t.category, t.status,
+               (account_id,name,language,meta_id,category,status,components,synced_at,quality_score,quality_updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(account_id,name,language) DO UPDATE SET meta_id=?4, category=?5, status=?6,
+               components=?7, synced_at=?8, quality_score=?9, quality_updated_at=?10,
+               status_reason=CASE WHEN ?6='APPROVED' THEN NULL ELSE status_reason END,
+               status_detail=CASE WHEN ?6='APPROVED' THEN NULL ELSE status_detail END,
+               status_recommendation=CASE WHEN ?6='APPROVED' THEN NULL ELSE status_recommendation END`
+          ).bind(accountId, t.name, t.language, t.id ?? null, t.category, t.status,
             JSON.stringify(t.components ?? []), syncMarker, score, qualityDate)
         }))
       }
 
-      await db.prepare('DELETE FROM templates WHERE synced_at <> ?1').bind(syncMarker).run()
+      await db.prepare(
+        'DELETE FROM templates WHERE account_id=?1 AND synced_at<>?2',
+      ).bind(accountId, syncMarker).run()
     },
-    async list() {
-      const rows = (await db.prepare(
-        'SELECT * FROM templates ORDER BY name, language'
-      ).all<RawTemplate>()).results
+    async list(accountId?: string) {
+      const rows = (await db.prepare(accountId === undefined
+        ? 'SELECT * FROM templates ORDER BY account_id,name,language'
+        : 'SELECT * FROM templates WHERE account_id=?1 ORDER BY name,language'
+      ).bind(...(accountId === undefined ? [] : [accountId])).all<RawTemplate>()).results
       return rows.map(decodeTemplate)
     },
-    async listByName(name: string) {
-      const rows = (await db.prepare(
-        'SELECT * FROM templates WHERE name = ?1 ORDER BY language'
-      ).bind(name).all<RawTemplate>()).results
+    async listByName(name: string, accountId?: string) {
+      const rows = (await db.prepare(accountId === undefined
+        ? 'SELECT * FROM templates WHERE name=?1 ORDER BY account_id,language'
+        : 'SELECT * FROM templates WHERE name=?1 AND account_id=?2 ORDER BY language'
+      ).bind(...(accountId === undefined ? [name] : [name, accountId])).all<RawTemplate>()).results
       return rows.map(decodeTemplate)
     },
-    async get(name: string, language: string) {
-      const r = await db.prepare(
-        'SELECT * FROM templates WHERE name = ?1 AND language = ?2'
-      ).bind(name, language).first<RawTemplate>()
+    async get(name: string, language: string, accountId?: string) {
+      const r = await db.prepare(accountId === undefined
+        ? 'SELECT * FROM templates WHERE name=?1 AND language=?2 ORDER BY account_id LIMIT 1'
+        : 'SELECT * FROM templates WHERE name=?1 AND language=?2 AND account_id=?3'
+      ).bind(...(accountId === undefined ? [name, language] : [name, language, accountId])).first<RawTemplate>()
       return r ? decodeTemplate(r) : null
     },
     async upsertSubmitted(input: {
@@ -103,18 +109,19 @@ export function templatesDb(db: D1Database) {
       category: string
       status: string
       components: unknown[]
+      accountId?: string
     }): Promise<void> {
       await db.prepare(
         `INSERT INTO templates
-           (name, language, meta_id, category, status, components, synced_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
-         ON CONFLICT(name, language) DO UPDATE SET
-           meta_id=COALESCE(?3, templates.meta_id), category=?4, status=?5,
-           components=?6, synced_at=datetime('now'),
+           (account_id,name,language,meta_id,category,status,components,synced_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,datetime('now'))
+         ON CONFLICT(account_id,name,language) DO UPDATE SET
+           meta_id=COALESCE(?4,templates.meta_id),category=?5,status=?6,
+           components=?7,synced_at=datetime('now'),
            status_reason=NULL, status_detail=NULL, status_recommendation=NULL,
            status_event_at=NULL, pending_category=NULL, category_update_at=NULL`
       ).bind(
-        input.name,
+        input.accountId ?? '', input.name,
         input.language,
         input.metaId ?? null,
         input.category,
@@ -122,11 +129,15 @@ export function templatesDb(db: D1Database) {
         JSON.stringify(input.components),
       ).run()
     },
-    async deleteByName(name: string): Promise<number> {
-      const result = await db.prepare('DELETE FROM templates WHERE name = ?1').bind(name).run()
+    async deleteByName(name: string, accountId?: string): Promise<number> {
+      const result = await db.prepare(accountId === undefined
+        ? 'DELETE FROM templates WHERE name=?1'
+        : 'DELETE FROM templates WHERE name=?1 AND account_id=?2'
+      ).bind(...(accountId === undefined ? [name] : [name, accountId])).run()
       return result.meta.changes ?? 0
     },
     async setStatusFromWebhook(input: {
+      accountId?: string
       name: string
       language?: string
       metaId?: string
@@ -154,15 +165,17 @@ export function templatesDb(db: D1Database) {
            status_recommendation = ?8,
            status_event_at = ?9,
            synced_at = datetime('now')
-         WHERE ((name = ?1 AND (?2 IS NULL OR language = ?2))
+         WHERE (?10 IS NULL OR account_id=?10)
+           AND ((name = ?1 AND (?2 IS NULL OR language = ?2))
             OR (?5 IS NOT NULL AND meta_id = ?5))
            AND COALESCE(status_event_at, 0) <= ?9`
       ).bind(input.name, input.language ?? null, input.status, input.category ?? null,
         input.metaId ?? null, input.reason ?? null, input.detail ?? null,
-        input.recommendation ?? null, eventAt).run()
+        input.recommendation ?? null, eventAt, input.accountId ?? null).run()
       return result.meta.changes ?? 0
     },
     async setQualityFromWebhook(input: {
+      accountId?: string
       name?: string
       language?: string
       metaId: string
@@ -172,7 +185,8 @@ export function templatesDb(db: D1Database) {
       const result = await db.prepare(
         `UPDATE templates SET quality_score=?4, quality_updated_at=?5,
            quality_event_at=?6, synced_at=datetime('now')
-         WHERE ((?1 IS NOT NULL AND name=?1 AND (?2 IS NULL OR language=?2)) OR meta_id=?3)
+         WHERE (?7 IS NULL OR account_id=?7)
+           AND ((?1 IS NOT NULL AND name=?1 AND (?2 IS NULL OR language=?2)) OR meta_id=?3)
            AND COALESCE(quality_event_at, 0) <= ?6`,
       ).bind(
         input.name ?? null,
@@ -180,11 +194,12 @@ export function templatesDb(db: D1Database) {
         input.metaId,
         input.score,
         new Date(input.eventAt * 1000).toISOString(),
-        input.eventAt,
+        input.eventAt, input.accountId ?? null,
       ).run()
       return result.meta.changes ?? 0
     },
     async setCategoryFromWebhook(input: {
+      accountId?: string
       metaId: string
       currentCategory?: string
       newCategory: string
@@ -199,14 +214,15 @@ export function templatesDb(db: D1Database) {
            category_update_at=CASE WHEN ?4=1 THEN ?5 ELSE NULL END,
            category_event_at=?6,
            synced_at=datetime('now')
-         WHERE meta_id=?1 AND COALESCE(category_event_at, 0) <= ?6`,
+         WHERE meta_id=?1 AND (?7 IS NULL OR account_id=?7)
+           AND COALESCE(category_event_at, 0) <= ?6`,
       ).bind(
         input.metaId,
         input.currentCategory ?? null,
         input.newCategory,
         input.pending ? 1 : 0,
         input.effectiveAt ?? null,
-        input.eventAt,
+        input.eventAt, input.accountId ?? null,
       ).run()
       return result.meta.changes ?? 0
     },
