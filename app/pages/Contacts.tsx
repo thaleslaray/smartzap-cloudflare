@@ -1933,7 +1933,7 @@ function ImportModal({ onClose, returnFocusRef }: { onClose: () => void; returnF
   const [csv, setCsv] = useState("");
   const [fileName, setFileName] = useState("");
   const [headers, setHeaders] = useState<string[]>([]);
-  const [mapping, setMapping] = useState<ImportMapping>({ phone: "", name: "", email: "", tags: "", defaultTags: [], customFields: {} });
+  const [mapping, setMapping] = useState<ImportMapping>({ phone: "", defaultTags: [], customFields: {} });
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [mappingFieldsOpen, setMappingFieldsOpen] = useState(false);
@@ -1958,7 +1958,14 @@ function ImportModal({ onClose, returnFocusRef }: { onClose: () => void; returnF
       if (!detectedHeaders.length) { setPreviewError("O CSV precisa ter uma linha de cabeçalhos."); return; }
       const phone = findImportColumn(detectedHeaders, ["telefone", "phone", "celular", "whatsapp", "número", "numero"]);
       setCsv(content); setFileName(file.name); setHeaders(detectedHeaders); setPreview(null); setPreviewError("");
-      setMapping({ phone, name: findImportColumn(detectedHeaders, ["nome", "name", "nome completo"]), email: findImportColumn(detectedHeaders, ["email", "e-mail", "e_mail"]), tags: findImportColumn(detectedHeaders, ["tags", "tag"]), defaultTags: [], customFields: {} });
+      setMapping({
+        phone,
+        name: findImportColumn(detectedHeaders, ["nome", "name", "nome completo"]) || undefined,
+        email: findImportColumn(detectedHeaders, ["email", "e-mail", "e_mail"]) || undefined,
+        tags: findImportColumn(detectedHeaders, ["tags", "tag"]) || undefined,
+        defaultTags: [],
+        customFields: {},
+      });
       setStep(2);
     };
     reader.readAsText(file, "UTF-8");

@@ -278,15 +278,12 @@ describe('contacts API', () => {
     const phone = `+5511${String(Date.now()).slice(-8)}`
     const request = () => SELF.fetch('https://x.com/api/contacts', {
       method: 'POST', headers: AUTH,
-      body: JSON.stringify({ phone, optInConfirmed: true }),
+      body: JSON.stringify({ phone }),
     })
     expect((await request()).status).toBe(201)
-    const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM consent_events')
-      .first<{ n: number }>()
     expect((await request()).status).toBe(409)
-    const after = await env.DB.prepare('SELECT COUNT(*) AS n FROM consent_events')
-      .first<{ n: number }>()
-    expect(after?.n).toBe(before?.n)
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM contacts WHERE phone = ?1')
+      .bind(phone).first<{ n: number }>()).toMatchObject({ n: 1 })
   })
   it('POST /api/contacts rejeita telefone inválido', async () => {
     const res = await SELF.fetch('https://x.com/api/contacts', {

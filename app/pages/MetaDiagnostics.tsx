@@ -60,24 +60,47 @@ type Health = {
   };
 };
 type Status = "pass" | "warn" | "fail" | "info";
+type DiagnosticChannel = {
+  id: string;
+  wabaId: string;
+  phoneNumberId: string;
+  displayName: string | null;
+  displayPhoneNumber: string | null;
+  isDefault: boolean;
+  status: string;
+};
 export default function MetaDiagnostics() {
   const [accessRequirementsConfirmed, setAccessRequirementsConfirmed] = useState(false);
   const [operatingMode, setOperatingMode] = useState<"direct" | "partner">("direct");
   const [canaryCandidate, setCanaryCandidate] = useState("");
+  const [conversionChannelId, setConversionChannelId] = useState("");
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: DiagnosticChannel[] }>("/api/whatsapp-channels"),
+  });
+  useEffect(() => {
+    if (conversionChannelId || !channels.data?.channels.length) return;
+    setConversionChannelId(
+      channels.data.channels.find((channel) => channel.isDefault)?.id ??
+      channels.data.channels[0].id,
+    );
+  }, [channels.data, conversionChannelId]);
   const query = useQuery({
-    queryKey: ["settings-health"],
-    queryFn: () => api<Health>("/api/settings/health"),
+    queryKey: ["settings-health", conversionChannelId],
+    queryFn: () => api<Health>(
+      `/api/settings/health${conversionChannelId ? `?channelId=${encodeURIComponent(conversionChannelId)}` : ""}`,
+    ),
   });
   const configureWebhook = useMutation({
     mutationFn: () =>
       api<{ ok: true; fields: string[] }>(
-        "/api/flows/meta/webhook-subscription",
+        `/api/flows/meta/webhook-subscription${conversionChannelId ? `?channelId=${encodeURIComponent(conversionChannelId)}` : ""}`,
         { method: "POST", body: "{}" },
       ),
     onSuccess: () => query.refetch(),
   });
-  const capi = useConversionDiagnostics();
-  const createDataset = useCreateConversionDataset();
+  const capi = useConversionDiagnostics(conversionChannelId || undefined);
+  const createDataset = useCreateConversionDataset(conversionChannelId || undefined);
   useEffect(() => {
     const storedMode = capi.data?.permissions.operatingMode;
     if (storedMode) setOperatingMode(storedMode);
@@ -100,9 +123,10 @@ export default function MetaDiagnostics() {
   );
   const canaryCandidates = useConversionCanaryCandidates(
     canaryPrerequisites && !Boolean(capi.data?.canary.accepted),
+    conversionChannelId || undefined,
   );
-  const runCanary = useRunConversionCanary();
-  const setConversionsEnabled = useSetConversionsEnabled();
+  const runCanary = useRunConversionCanary(conversionChannelId || undefined);
+  const setConversionsEnabled = useSetConversionsEnabled(conversionChannelId || undefined);
   if (query.isLoading)
     return <PageLoading label="Executando diagnóstico Meta…" />;
   if (query.error) return <PageError message={query.error.message} />;
@@ -287,15 +311,38 @@ export default function MetaDiagnostics() {
               Envie Lead enviado, Lead qualificado e Compra para a Meta usando a origem real da conversa. O SmartZap não envia texto, mídia, telefone ou e-mail.
             </p>
           </div>
-          {capi.data && (
-            <span className={`w-fit rounded-full px-3 py-1 text-xs font-medium ${
-              capi.data.enabled
-                ? "bg-primary-500/15 text-primary-300"
-                : "bg-zinc-800 text-zinc-400"
-            }`}>
-              {capi.data.enabled ? "Ativo" : "Desativado"}
-            </span>
-          )}
+          <div className="flex flex-col items-start gap-2 sm:items-end">
+            {(channels.data?.channels.length ?? 0) > 1 && (
+              <label className="text-xs text-zinc-500">
+                Número / WABA
+                <select
+                  aria-label="Número para Conversões Meta"
+                  value={conversionChannelId}
+                  onChange={(event) => {
+                    setConversionChannelId(event.target.value);
+                    setCanaryCandidate("");
+                    setAccessRequirementsConfirmed(false);
+                  }}
+                  className="mt-1 block rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200"
+                >
+                  {channels.data?.channels.map((channel) => (
+                    <option key={channel.id} value={channel.id}>
+                      {channel.displayName || channel.displayPhoneNumber || channel.phoneNumberId} · WABA {channel.wabaId}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {capi.data && (
+              <span className={`w-fit rounded-full px-3 py-1 text-xs font-medium ${
+                capi.data.enabled
+                  ? "bg-primary-500/15 text-primary-300"
+                  : "bg-zinc-800 text-zinc-400"
+              }`}>
+                {capi.data.enabled ? "Ativo" : "Desativado"}
+              </span>
+            )}
+          </div>
         </div>
 
         {capi.isLoading ? (
@@ -446,7 +493,7 @@ export default function MetaDiagnostics() {
               <p className="text-sm text-zinc-500">{capi.data.message}</p>
               <button
                 type="button"
-                className={capi.data.enabled ? btnSecondary : "legacy-primary-action inline-flex min-h-11 items-center justify-center rounded-lg border px-4 text-sm font-semibold"}
+                className={capi.data.enabled ? btnSecondary : "premium-primary inline-flex min-h-11 items-center justify-center rounded-xl border px-4 text-sm font-semibold"}
                 disabled={setConversionsEnabled.isPending || (
                   !capi.data.enabled && (
                     capi.data.permissions.whatsappBusinessManagement !== true ||

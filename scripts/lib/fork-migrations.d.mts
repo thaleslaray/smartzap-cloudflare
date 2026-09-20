@@ -25,3 +25,9 @@ export function assertSchemaTransition(input: {
   targetSchema: number;
   manifest: ForkMigrationManifest;
 }): ForkMigration[];
+
+export function migrationFilesForDeployment(input: {
+  currentSchema: number;
+  freshDatabase: boolean;
+  manifest: ForkMigrationManifest;
+}): ForkMigration[];

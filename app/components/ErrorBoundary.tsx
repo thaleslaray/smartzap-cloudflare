@@ -58,7 +58,7 @@ export class ErrorBoundary extends Component<Props, State> {
             Nenhum disparo foi iniciado por esta falha. Recarregue para buscar novamente o estado salvo no servidor.
           </p>
           <div className="mt-6 flex justify-center gap-2">
-            <a href="/" className={btnSecondary}>Ir ao dashboard</a>
+            <a href="/dashboard" className={btnSecondary}>Ir ao dashboard</a>
             <button className={btnPrimary} onClick={() => location.reload()}>Recarregar</button>
           </div>
         </Card>

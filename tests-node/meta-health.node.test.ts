@@ -46,7 +46,10 @@ describe("apresentação da saúde Meta", () => {
     })).toMatchObject({
       title: "Credencial rejeitada",
       tone: "danger",
+      message: expect.stringContaining("App Secret"),
     });
+    expect(metaVerificationUnavailableMessage(invalid)).toContain("token de acesso");
+    expect(metaVerificationUnavailableMessage(invalid)).toContain("App Secret");
     expect(metaFactPresentation(false, invalid, "válido", "inválido")).toEqual({
       status: "fail",
       message: "inválido",

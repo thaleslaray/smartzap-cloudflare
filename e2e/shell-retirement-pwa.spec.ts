@@ -35,24 +35,10 @@ test("rotas removidas e desconhecidas têm estados explícitos", async ({ page }
   await expect(page.getByRole("heading", { name: "Esta página não existe" })).toBeVisible();
 });
 
-test("onboarding deriva o progresso da saúde real do ambiente", async ({ page }) => {
-  await page.route("**/api/settings/health", async (route) => {
-    await route.fulfill({
-      contentType: "application/json",
-      body: JSON.stringify({
-        whatsappConfigured: false,
-        metaLive: false,
-        webhookConfigured: false,
-        approvedTemplates: 0,
-      }),
-    });
-  });
+test("app liberado não mantém um segundo onboarding flutuante", async ({ page }) => {
   await login(page);
-  const onboarding = page.getByRole("complementary", { name: "Configuração inicial" });
-  await expect(onboarding).toBeVisible();
-  await expect(onboarding).toContainText("0 de 4 etapas concluídas");
-  await onboarding.getByRole("button", { name: "Fechar configuração inicial" }).click();
-  await expect(onboarding).toBeHidden();
+  await expect(page.getByRole("complementary", { name: "Configuração inicial" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Configuração inicial" })).toHaveCount(0);
 });
 
 test("manifesto e service worker públicos estão disponíveis", async ({ request }) => {

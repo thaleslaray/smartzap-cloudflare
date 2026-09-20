@@ -71,7 +71,7 @@ for (const viewport of viewports) {
   test(`lista responsiva ${viewport.name}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     await login(page);
-    await page.route("**/api/template-projects", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project] }) }));
+    await page.route(/\/api\/template-projects(?:\?.*)?$/, (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [project] }) }));
     await page.goto("/templates?tab=projects");
     const projectTitle = viewport.width < 1024
       ? page.locator("p").filter({ hasText: project.title })

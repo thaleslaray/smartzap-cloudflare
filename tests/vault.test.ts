@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
   finalizeVaultRotation,
+  deleteVaultJsonWhenIdle,
   getVaultRotationStatus,
   hasValidVaultKey,
   readVaultJson,
@@ -23,16 +24,35 @@ describe("cofre de segredos", () => {
 
   it("persiste somente ciphertext e autentica o registro", async () => {
     const name = `vault_${crypto.randomUUID().replaceAll("-", "")}`;
+    const sibling = `${name}_sibling`;
     const secret = `token-${crypto.randomUUID()}`;
     await writeVaultJson(env.DB, KEY_A, name, { secret, appId: "123456" });
+    await writeVaultJson(env.DB, KEY_A, sibling, { secret, appId: "123456" });
     const row = await env.DB.prepare(
       "SELECT ciphertext,iv,key_version FROM secret_vault WHERE name=?1",
     ).bind(name).first<{ ciphertext: string; iv: string; key_version: number }>();
+    const siblingRow = await env.DB.prepare(
+      "SELECT ciphertext,iv FROM secret_vault WHERE name=?1",
+    ).bind(sibling).first<{ ciphertext: string; iv: string }>();
     expect(row?.ciphertext).not.toContain(secret);
     expect(row?.iv).not.toBe("");
+    expect(siblingRow?.iv).not.toBe(row?.iv);
+    expect(siblingRow?.ciphertext).not.toBe(row?.ciphertext);
     expect(row?.key_version).toBe(1);
     expect(await readVaultJson(env.DB, KEY_A, name)).toEqual({ secret, appId: "123456" });
     await expect(readVaultJson(env.DB, KEY_B, name)).rejects.toThrow("não foi possível abrir o cofre");
+    await env.DB.prepare(
+      "UPDATE secret_vault SET ciphertext=?1,iv=?2 WHERE name=?3",
+    ).bind(row!.ciphertext, row!.iv, sibling).run();
+    await expect(readVaultJson(env.DB, KEY_A, sibling)).rejects.toThrow("não foi possível abrir o cofre");
+    await env.DB.prepare("DELETE FROM secret_vault WHERE name=?1").bind(sibling).run();
+  });
+
+  it("remove um segredo somente com o cofre ocioso", async () => {
+    const name = `delete_${crypto.randomUUID().replaceAll("-", "")}`;
+    await writeVaultJson(env.DB, KEY_A, name, { secret: "não pode permanecer" });
+    await deleteVaultJsonWhenIdle(env.DB, name);
+    expect(await readVaultJson(env.DB, KEY_A, name)).toBeNull();
   });
 
   it("bloqueia gravações durante a rotação e só reabre após promoção", async () => {

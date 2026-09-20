@@ -32,9 +32,9 @@ async function seedCampaign(phones: string[]) {
   const cdb = campaignsDb(env.DB)
   const ccdb = campaignContactsDb(env.DB)
   await env.DB.prepare(
-    `INSERT INTO templates (name, language, category, status, components)
-     VALUES ('promo_wf', 'pt_BR', 'MARKETING', 'APPROVED', '[]')
-     ON CONFLICT(name, language) DO UPDATE SET status = 'APPROVED'`
+    `INSERT INTO templates (account_id,name,language,category,status,components)
+     VALUES ('','promo_wf','pt_BR','MARKETING','APPROVED','[]')
+     ON CONFLICT(account_id,name,language) DO UPDATE SET status='APPROVED'`
   ).run()
   const campaign = await cdb.create({ name: 'WF', template_name: 'promo_wf' })
   const rows: { contactId: string; phone: string; status: 'pending' }[] = []
@@ -54,6 +54,34 @@ const metaError = (code: number) =>
   new Response(JSON.stringify({ error: { code, message: `erro ${code}` } }), { status: 400 })
 
 describe('sendCampaignBatch', () => {
+  it('valida o template na conta da credencial do canal da campanha', async () => {
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 10)
+    const templateName = `promo_waba_${suffix}`
+    const accountA = `workflow_account_a_${suffix}`
+    const accountB = `workflow_account_b_${suffix}`
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO templates(account_id,name,language,category,status,components,quality_score)
+         VALUES(?1,?2,'pt_BR','MARKETING','APPROVED','[]','RED')`,
+      ).bind(accountA, templateName),
+      env.DB.prepare(
+        `INSERT INTO templates(account_id,name,language,category,status,components)
+         VALUES(?1,?2,'pt_BR','MARKETING','APPROVED','[]')`,
+      ).bind(accountB, templateName),
+    ])
+    const campaign = await campaignsDb(env.DB).create({ name: `WABA ${suffix}`, template_name: templateName })
+    const contact = await contactsDb(env.DB).createOptInWithConsent(
+      { phone: uniquePhone() }, 'consentimento de teste')
+    await campaignContactsDb(env.DB).bulkInsert(campaign.id, [{
+      contactId: contact!.id, phone: contact!.phone, status: 'pending',
+    }])
+    await campaignsDb(env.DB).setTotal(campaign.id, 1)
+    vi.stubGlobal('fetch', vi.fn(async () => metaOk(`wamid.${suffix}`)))
+
+    expect(await sendCampaignBatch(env, campaign.id, { ...creds, accountId: accountB }, 80)).toBe(true)
+    expect((await campaignContactsDb(env.DB).countByStatus(campaign.id)).sent).toBe(1)
+  })
+
   it('payload renderizado inválido falha antes de consumir tentativa do piloto', async () => {
     const allowed = uniquePilotPhone()
     await env.DB.prepare('DELETE FROM pilot_send_ledger').run()
@@ -310,9 +338,13 @@ describe('loadSendConfig', () => {
       expect(JSON.stringify(result)).not.toContain('test-token')
       expect(JSON.stringify(result)).not.toContain('dev-meta-secret')
     } finally {
-      await env.DB.prepare(
-        "DELETE FROM settings WHERE key IN ('whatsapp_phone_id', 'whatsapp_waba_id')"
-      ).run()
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM whatsapp_channels'),
+        env.DB.prepare('DELETE FROM whatsapp_accounts'),
+        env.DB.prepare(
+          "DELETE FROM settings WHERE key IN ('whatsapp_phone_id', 'whatsapp_waba_id')"
+        ),
+      ])
     }
   })
 })

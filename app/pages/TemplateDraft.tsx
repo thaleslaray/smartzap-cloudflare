@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, Braces, Check, ChevronRight, Eye, Save, Send } from "lucide-react";
 import { api } from "../lib/api";
 import {
@@ -77,6 +77,9 @@ const draftControlClass =
 export default function TemplateDraft() {
   const { id = "new" } = useParams();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const channelId = searchParams.get("channelId")?.trim() ?? "";
+  const channelSuffix = channelId ? `?channelId=${encodeURIComponent(channelId)}` : "";
   const qc = useQueryClient();
   const isNew = id === "new";
   const [step, setStep] = useState(1);
@@ -85,8 +88,8 @@ export default function TemplateDraft() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const draft = useQuery({
-    queryKey: ["template-draft", id],
-    queryFn: () => api<Draft>(`/api/templates/drafts/${id}`),
+    queryKey: ["template-draft", id, channelId],
+    queryFn: () => api<Draft>(`/api/templates/drafts/${id}${channelSuffix}`),
     enabled: !isNew,
   });
   useEffect(() => {
@@ -163,26 +166,28 @@ export default function TemplateDraft() {
   const save = useMutation({
     mutationFn: () =>
       api<Draft>(
-        savedId ? `/api/templates/drafts/${savedId}` : "/api/templates/drafts",
+        savedId
+          ? `/api/templates/drafts/${savedId}${channelSuffix}`
+          : `/api/templates/drafts${channelSuffix}`,
         { method: savedId ? "PATCH" : "POST", body: JSON.stringify(payload) },
       ),
     onSuccess: (value) => {
       setSavedId(value.id);
       qc.invalidateQueries({ queryKey: ["templates"] });
-      if (isNew) navigate(`/templates/drafts/${value.id}`, { replace: true });
+      if (isNew) navigate(`/templates/drafts/${value.id}${channelSuffix}`, { replace: true });
     },
   });
   const submit = useMutation({
     mutationFn: async () => {
       let target = savedId;
       if (!target) target = (await save.mutateAsync()).id;
-      return api<{ ok: true }>(`/api/templates/drafts/${target}/submit`, {
+      return api<{ ok: true }>(`/api/templates/drafts/${target}/submit${channelSuffix}`, {
         method: "POST",
       });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["templates"] });
-      navigate("/templates");
+      navigate(`/templates${channelSuffix}`);
     },
   });
   if (draft.isLoading) return <PageLoading label="Carregando rascunho…" />;
@@ -222,7 +227,7 @@ export default function TemplateDraft() {
       <div className="flex min-w-0 flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div className="flex min-w-0 items-center gap-3">
           <button
-            onClick={() => navigate("/templates")}
+            onClick={() => navigate(`/templates${channelSuffix}`)}
             className="inline-flex w-[89px] shrink-0 items-center justify-center rounded-lg border border-[var(--ds-border-default)] bg-[var(--ds-bg-elevated)] px-4 py-2 text-sm text-zinc-400 hover:text-white"
           >
             <ArrowLeft size={16} /> Voltar

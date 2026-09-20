@@ -63,6 +63,16 @@ type SavedSegment = {
   description: string | null;
   rules: unknown;
 };
+type WhatsAppChannel = {
+  id: string;
+  wabaId: string;
+  phoneNumberId: string;
+  displayPhoneNumber: string | null;
+  displayName: string | null;
+  connectionMode: "cloud_api_exclusive" | "coexistence";
+  isDefault: boolean;
+  status: string;
+};
 
 const STEP_LABELS = ["Configuração", "Público", "Validação", "Agendamento"];
 
@@ -147,6 +157,7 @@ export default function CampaignNew() {
   const [templateSelection, setTemplateSelection] = useState<Template | null>(
     null,
   );
+  const [selectedChannelId, setSelectedChannelId] = useState("");
   const [templateSearch, setTemplateSearch] = useState("");
   const [templateCategory, setTemplateCategory] = useState("");
   const [showAllTemplates, setShowAllTemplates] = useState(false);
@@ -201,9 +212,23 @@ export default function CampaignNew() {
   const [previewExpanded, setPreviewExpanded] = useState(false);
 
   const templates = useQuery({
-    queryKey: ["templates"],
-    queryFn: () => api<{ items: Template[] }>("/api/templates"),
+    queryKey: ["templates", selectedChannelId],
+    queryFn: () => api<{ items: Template[] }>(
+      selectedChannelId
+        ? `/api/templates?channelId=${encodeURIComponent(selectedChannelId)}`
+        : "/api/templates",
+    ),
   });
+  const channels = useQuery({
+    queryKey: ["whatsapp-channels"],
+    queryFn: () => api<{ channels: WhatsAppChannel[] }>("/api/whatsapp-channels"),
+  });
+  const activeChannels = channels.data?.channels.filter((channel) => channel.status === "active") ?? [];
+  useEffect(() => {
+    if (selectedChannelId || !activeChannels.length) return;
+    const defaultChannel = activeChannels.find((channel) => channel.isDefault) ?? activeChannels[0];
+    setSelectedChannelId(defaultChannel.id);
+  }, [activeChannels, selectedChannelId]);
   const exchangeRateQuery = useExchangeRate();
   const contacts = useContacts("", 1, "opt_in");
   const savedTestContact = useQuery({
@@ -675,6 +700,31 @@ export default function CampaignNew() {
 
           {step === 1 && (
             <div className="space-y-6">
+              <section className="rounded-2xl border border-[var(--ds-border-default)] bg-[var(--ds-bg-surface)] p-5 shadow-[0_10px_26px_rgba(0,0,0,0.3)]">
+                <label className="block text-xs font-medium text-[var(--ds-text-secondary)]">
+                  <span className="mb-3 block uppercase tracking-widest">Número remetente</span>
+                  <select
+                    aria-label="Número remetente"
+                    value={selectedChannelId}
+                    onChange={(event) => setSelectedChannelId(event.target.value)}
+                    className="h-11 w-full rounded-[14px] border border-[var(--ds-border-default)] bg-[var(--ds-bg-elevated)] px-4 text-sm text-zinc-100"
+                  >
+                    <option value="">Selecione o número que enviará a campanha</option>
+                    {activeChannels.map((channel) => (
+                      <option key={channel.id} value={channel.id}>
+                        {channel.displayName || channel.displayPhoneNumber || channel.phoneNumberId} · {channel.connectionMode === "coexistence" ? "Coexistência" : "Cloud API"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {channels.error && <p className="mt-3 text-sm text-red-300">{channels.error.message}</p>}
+                {!channels.isPending && !channels.error && activeChannels.length === 0 && (
+                  <p className="mt-3 text-sm text-amber-300">Cadastre ou retome um canal em Configurações antes de criar a campanha.</p>
+                )}
+                {selectedChannelId && (
+                  <p className="mt-3 text-xs text-[var(--ds-text-muted)]">O remetente fica fixado nesta campanha e não será trocado automaticamente durante o envio.</p>
+                )}
+              </section>
               <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_10rem] sm:items-end">
                 <label className="block min-w-0 text-xs font-medium text-[var(--ds-text-secondary)]">
                   <span className="mb-4 block">Nome da campanha</span>
@@ -900,7 +950,7 @@ export default function CampaignNew() {
                 <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
                   <button
                     type="button"
-                    onClick={() => navigate("/")}
+                    onClick={() => navigate("/dashboard")}
                     className="text-sm text-[var(--ds-text-secondary)] transition hover:text-[var(--ds-text-primary)]"
                   >
                     Voltar
@@ -918,6 +968,7 @@ export default function CampaignNew() {
                     <button
                       disabled={
                         !name ||
+                        !selectedChannelId ||
                         !templateSelection ||
                         unsupportedSelection ||
                         hasIncompleteTemplateMapping ||
@@ -929,6 +980,7 @@ export default function CampaignNew() {
                             name,
                             template_name: templateSelection!.name,
                             template_language: templateSelection!.language,
+                            channel_id: selectedChannelId,
                             variable_mapping: selectedKeys.length
                               ? mapping
                               : undefined,

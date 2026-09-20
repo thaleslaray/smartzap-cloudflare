@@ -36,7 +36,7 @@ describe("preflight do canário Meta", () => {
     });
   });
 
-  it("reprova quando o fallback da WABA não acompanha o override do número", () => {
+  it("preserva o fallback da WABA quando o telefone e destino efetivo estão corretos", () => {
     const result = resolveMetaCallbackPreflight(
       {
         meta: {
@@ -53,9 +53,16 @@ describe("preflight do canário Meta", () => {
       "https://smartzap-staging.example.workers.dev/",
     );
 
-    expect(result.callbackMatchesStaging).toBe(false);
+    expect(result.callbackMatchesStaging).toBe(true);
     expect(result.callbackUrl).toBe(
       "https://smartzap-staging.example.workers.dev/webhook",
     );
+  });
+
+  it("reprova destino efetivo divergente mesmo com override do telefone correto", () => {
+    expect(resolveMetaCallbackPreflight({ meta: {
+      phoneWebhookCallbackUrl: "https://smartzap-staging.example.workers.dev/webhook",
+      effectiveWebhookCallbackUrl: "https://smartzap.example.workers.dev/webhook",
+    } }, "https://smartzap-staging.example.workers.dev").callbackMatchesStaging).toBe(false);
   });
 });

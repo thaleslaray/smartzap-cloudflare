@@ -2,6 +2,8 @@
 
 WhatsApp oficial para campanhas, Inbox, contatos e templates, executado inteiramente na conta Cloudflare de quem instala.
 
+O SmartZap é um produto instalável e self-hosted, não um SaaS operado pela Escola de Automação. Cada proprietário mantém sua própria Cloudflare, ativos Meta, dados, cobrança e decisões de atualização. Consulte o [modelo de produto e distribuição](docs/PRODUCT_DISTRIBUTION_MODEL.md).
+
 ## Escolha como instalar
 
 ### 1. Fork próprio — recomendado para produção
@@ -13,12 +15,10 @@ terceiros.
 
 1. Abra **[Instalar com meu próprio código](https://instalar.escoladeautomacao.com/smartzap/fork/)**.
 2. Crie o fork no GitHub.
-3. Confirme e proteja o fork com
-   `npm run fork:verify -- --owner=SEU_OWNER --prepare --protect-main`.
-4. Importe o fork no Workers Builds.
-5. Use `npm run fork:deploy` em produção e `npm run fork:branch` como comando
+3. Importe o fork no Workers Builds.
+4. Use `npm run fork:deploy` em produção e `npm run fork:branch` como comando
    não produtivo; somente `staging/*` provisiona staging físico.
-6. Abra `/setup` e homologue a Meta.
+5. Abra `/setup` e homologue a Meta.
 
 Consulte [instalação com fork](docs/FORK_INSTALLATION.md),
 [política de atualizações](UPDATE_POLICY.md), [suporte](SUPPORT.md) e
@@ -99,7 +99,7 @@ O núcleo só é liberado quando estes gates passam:
 3. Token, App ID, App Secret, Verify Token, Phone Number ID e WABA validados ao vivo na Meta.
 4. Webhook configurado em `https://SEU-DOMINIO/webhook`.
 5. Pelo menos um template aprovado sincronizado.
-6. Mensagem enviada para contato autorizado e confirmada como `sent → delivered → read` pelo webhook e Queue.
+6. Mensagem enviada para contato autorizado e confirmada como `delivered` ou `read` pelo webhook e Queue; confirmação de leitura é opcional.
 
 IA, CAPI, calendário, MiniApps dinâmicos e demais integrações são módulos opcionais e não bloqueiam o núcleo.
 
@@ -113,6 +113,8 @@ No painel do aplicativo Meta:
 - confirme a inscrição do aplicativo em `WABA_ID/subscribed_apps`.
 
 O SmartZap valida assinatura HMAC do `POST`, token do `GET`, aplicativo, WABA, número, escopos e callback efetivo.
+
+O caminho atual usa Cloud API. A futura modalidade Coexistence, em que o mesmo número continua no WhatsApp Business App, possui requisitos e eventos adicionais e não deve ser tratada como uma simples troca de credenciais. Consulte [Coexistence e mudanças da Meta em outubro de 2026](docs/META_COEXISTENCE_AND_OCTOBER_2026.md).
 
 ## Desenvolvimento local
 
@@ -130,7 +132,7 @@ Validação principal:
 
 ```sh
 npm test
-npm run typecheck
+npx tsc --noEmit
 npm run build
 npm run e2e
 ```

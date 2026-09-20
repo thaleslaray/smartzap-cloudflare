@@ -4,7 +4,8 @@ import { verifyMetaSignature } from '../whatsapp/webhook-verify'
 import { timingSafeEqualStr } from '../middleware/auth'
 import { readBodyBytes } from './body'
 import { minimizeReferralUrl } from '../domain/conversions'
-import { getMetaSecrets } from '../whatsapp/credentials'
+import { getWebhookMetaCandidates } from '../whatsapp/credentials'
+import { whatsappChannelsDb } from '../db/whatsapp-channels'
 
 const MAX_ENVELOPE_ENTRIES = 100
 const MAX_CHANGES_PER_ENTRY = 100
@@ -12,6 +13,7 @@ const MAX_CHANGES_PER_ENTRY = 100
 // comportar lotes maiores sem impedir a proteção de memória e o batch de Queue.
 const MAX_WEBHOOK_BYTES = 3 * 1024 * 1024
 const MAX_EVENTS_PER_REQUEST = 1000
+const MAX_HISTORY_MESSAGES_PER_REQUEST = 10_000
 const MAX_ERRORS_PER_CONTAINER = 20
 
 const MetaErrorSchema = z.object({
@@ -128,6 +130,48 @@ const InboundMessageSchema = z.object({
   (value) => Boolean(value.from || value.from_user_id),
   "mensagem sem identidade Meta",
 )
+const EchoMessageSchema = z.object({
+  from: z.string().regex(/^\+?\d{5,32}$/),
+  to: z.string().regex(/^\+?\d{5,32}$/),
+  id: z.string().min(1).max(512),
+  timestamp: z.string().regex(/^\d{1,16}$/)
+    .refine((value) => Number.isSafeInteger(Number(value))),
+  type: z.string().min(1).max(64),
+}).passthrough()
+const HistoryMessageSchema = z.object({
+  from: z.string().regex(/^\+?\d{5,32}$/),
+  to: z.string().regex(/^\+?\d{5,32}$/).optional(),
+  id: z.string().min(1).max(512),
+  timestamp: z.string().regex(/^\d{1,16}$/)
+    .refine((value) => Number.isSafeInteger(Number(value))),
+  type: z.string().min(1).max(64),
+  history_context: z.object({
+    status: z.enum(['DELIVERED', 'ERROR', 'PENDING', 'PLAYED', 'READ', 'SENT']),
+  }).passthrough().optional(),
+}).passthrough()
+const HistoryMetadataSchema = z.object({
+  phase: z.number().int().min(0).max(2),
+  chunk_order: z.number().int().nonnegative(),
+  progress: z.number().int().min(0).max(100),
+}).passthrough()
+const AppStateContactSchema = z.object({
+  phone_number: z.string().regex(/^\+?\d{5,32}$/),
+  full_name: z.string().trim().min(1).max(256).optional(),
+  first_name: z.string().trim().min(1).max(256).optional(),
+}).passthrough()
+const AppStateSyncSchema = z.object({
+  type: z.literal('contact'),
+  contact: AppStateContactSchema,
+  action: z.enum(['add', 'remove']),
+  metadata: z.object({
+    timestamp: z.string().regex(/^\d{1,16}$/)
+      .refine((value) => Number.isSafeInteger(Number(value))
+        && Number(value) <= 253_402_300_799),
+  }).passthrough(),
+}).passthrough().superRefine((value, context) => {
+  if (value.action === 'add' && !value.contact.full_name && !value.contact.first_name)
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'contato adicionado sem nome' })
+})
 const ReferralSchema = z.object({
   ctwa_clid: z.string().min(1).max(2048).optional(),
   source_id: z.string().min(1).max(512).optional(),
@@ -174,8 +218,173 @@ export type MetaInboundMessage = {
   }
 }
 
+export type MetaEchoMessage = {
+  id: string
+  to: string
+  timestamp: string
+  type: string
+  textBody?: string
+  content?: Record<string, unknown>
+}
+export type MetaMessageMutation = {
+  id: string
+  originalMessageId: string
+  timestamp: string
+  action: 'edit' | 'revoke'
+  direction: 'inbound' | 'outbound'
+  messageType?: string
+  textBody?: string
+  content?: Record<string, unknown>
+}
+export type MetaHistoryMessage = MetaEchoMessage & {
+  direction: 'inbound' | 'outbound'
+  contactPhone: string
+  historyStatus?: 'DELIVERED' | 'ERROR' | 'PENDING' | 'PLAYED' | 'READ' | 'SENT'
+}
+
 function boundedString(value: unknown, max: number): string | undefined {
   return typeof value === 'string' && value.length <= max ? value : undefined
+}
+
+function extractEchoMessage(candidate: unknown): MetaEchoMessage | null {
+  const parsed = EchoMessageSchema.safeParse(candidate)
+  if (!parsed.success) return null
+  const item = candidate as Record<string, unknown>
+  const type = parsed.data.type.toLowerCase()
+  let textBody: string | undefined
+  const content: Record<string, unknown> = { source: 'whatsapp_business_app_echo' }
+  if (type === 'text') {
+    const text = item.text && typeof item.text === 'object'
+      ? item.text as Record<string, unknown> : null
+    textBody = boundedString(text?.body, 4096)
+    if (!textBody) return null
+  } else if (['image', 'video', 'audio', 'document', 'sticker'].includes(type)) {
+    const media = item[type] && typeof item[type] === 'object'
+      ? item[type] as Record<string, unknown> : null
+    if (!media) return null
+    textBody = boundedString(media.caption, 4096)
+    const mediaId = boundedString(media.id, 512)
+    const mimeType = boundedString(media.mime_type, 256)
+    const filename = boundedString(media.filename, 512)
+    if (mediaId) content.mediaId = mediaId
+    if (mimeType) content.mimeType = mimeType
+    if (filename) content.filename = filename
+  }
+  return {
+    id: parsed.data.id,
+    to: parsed.data.to.replace(/^\+/, ''),
+    timestamp: parsed.data.timestamp,
+    type,
+    ...(textBody ? { textBody } : {}),
+    content,
+  }
+}
+
+function extractMessageMutation(
+  candidate: unknown,
+  direction: 'inbound' | 'outbound',
+): MetaMessageMutation | null {
+  if (!candidate || typeof candidate !== 'object') return null
+  const item = candidate as Record<string, unknown>
+  const from = boundedString(item.from, 33)
+  const to = boundedString(item.to, 33)
+  if (!from || !/^\+?\d{5,32}$/.test(from)
+    || (direction === 'outbound' && (!to || !/^\+?\d{5,32}$/.test(to)))) return null
+  const id = boundedString(item.id, 512)
+  const timestamp = boundedString(item.timestamp, 16)
+  const action = item.type === 'edit' || item.type === 'revoke' ? item.type : null
+  if (!id || !timestamp || !/^\d{1,16}$/.test(timestamp)
+    || !Number.isSafeInteger(Number(timestamp)) || !action) return null
+  const payload = item[action] && typeof item[action] === 'object'
+    ? item[action] as Record<string, unknown> : null
+  const originalMessageId = boundedString(payload?.original_message_id, 512)
+  if (!originalMessageId) return null
+  if (action === 'revoke') return {
+    id, originalMessageId, timestamp, action, direction,
+  }
+  const message = payload?.message && typeof payload.message === 'object'
+    ? payload.message as Record<string, unknown> : null
+  if (!message) return null
+  const explicitType = boundedString(message.type, 64)?.toLowerCase()
+  const messageType = explicitType ?? ['text', 'image', 'video', 'audio', 'document', 'sticker']
+    .find((key) => message[key] && typeof message[key] === 'object')
+  if (!messageType) return null
+  let textBody: string | undefined
+  const content: Record<string, unknown> = { source: 'whatsapp_message_edit' }
+  if (messageType === 'text') {
+    const text = message.text && typeof message.text === 'object'
+      ? message.text as Record<string, unknown> : null
+    textBody = boundedString(text?.body, 4096)
+    if (!textBody) return null
+  } else if (['image', 'video', 'audio', 'document', 'sticker'].includes(messageType)) {
+    const media = message[messageType] && typeof message[messageType] === 'object'
+      ? message[messageType] as Record<string, unknown> : null
+    if (!media) return null
+    textBody = boundedString(media.caption, 4096)
+    const mediaId = boundedString(media.id, 512)
+    const mimeType = boundedString(media.mime_type, 256)
+    const filename = boundedString(media.filename, 512)
+    const sha256 = boundedString(media.sha256, 256)
+    if (mediaId) content.mediaId = mediaId
+    if (mimeType) content.mimeType = mimeType
+    if (filename) content.filename = filename
+    if (sha256) content.sha256 = sha256
+  } else return null
+  return {
+    id, originalMessageId, timestamp, action, direction, messageType,
+    ...(textBody ? { textBody } : {}), content,
+  }
+}
+
+function extractHistoryMessage(
+  candidate: unknown,
+  businessPhone: string,
+  threadPhone: string,
+): MetaHistoryMessage | null {
+  const parsed = HistoryMessageSchema.safeParse(candidate)
+  if (!parsed.success) return null
+  const item = candidate as Record<string, unknown>
+  const from = parsed.data.from.replace(/^\+/, '')
+  const contactPhone = threadPhone.replace(/^\+/, '')
+  const direction = from === businessPhone.replace(/^\+/, '') ? 'outbound' : 'inbound'
+  if (direction === 'inbound' && from !== contactPhone) return null
+  const type = parsed.data.type.toLowerCase()
+  let textBody: string | undefined
+  const content: Record<string, unknown> = { source: 'whatsapp_business_app_history' }
+  if (type === 'text') {
+    const text = item.text && typeof item.text === 'object'
+      ? item.text as Record<string, unknown> : null
+    textBody = boundedString(text?.body, 4096)
+    if (!textBody) return null
+  } else if (['image', 'video', 'audio', 'document', 'sticker'].includes(type)) {
+    const media = item[type] && typeof item[type] === 'object'
+      ? item[type] as Record<string, unknown> : null
+    if (!media) return null
+    textBody = boundedString(media.caption, 4096)
+    const mediaId = boundedString(media.id, 512)
+    const mimeType = boundedString(media.mime_type, 256)
+    const filename = boundedString(media.filename, 512)
+    if (mediaId) content.mediaId = mediaId
+    if (mimeType) content.mimeType = mimeType
+    if (filename) content.filename = filename
+  } else if (type !== 'media_placeholder') {
+    content.unsupportedHistoryType = type
+  }
+  if (parsed.data.history_context?.status)
+    content.historyStatus = parsed.data.history_context.status
+  return {
+    id: parsed.data.id,
+    to: contactPhone,
+    contactPhone,
+    direction,
+    timestamp: parsed.data.timestamp,
+    type,
+    ...(textBody ? { textBody } : {}),
+    content,
+    ...(parsed.data.history_context?.status
+      ? { historyStatus: parsed.data.history_context.status }
+      : {}),
+  }
 }
 
 function extractInboundMessage(
@@ -332,6 +541,11 @@ function extractInboundMessage(
 export type MetaWebhookEvent =
   | { kind: 'status'; wabaId: string; phoneNumberId: string; status: MetaStatus }
   | { kind: 'inbound_message'; wabaId: string; phoneNumberId: string; message: MetaInboundMessage }
+  | { kind: 'message_echo'; wabaId: string; phoneNumberId: string; message: MetaEchoMessage }
+  | { kind: 'message_mutation'; wabaId: string; phoneNumberId: string; mutation: MetaMessageMutation }
+  | { kind: 'history_message'; wabaId: string; phoneNumberId: string; phase: number; chunkOrder: number; progress: number; message: MetaHistoryMessage }
+  | { kind: 'history_progress'; wabaId: string; phoneNumberId: string; phase?: number; chunkOrder?: number; progress?: number; error?: MetaWebhookError }
+  | { kind: 'contact_sync'; wabaId: string; phoneNumberId: string; item: z.infer<typeof AppStateSyncSchema> }
   | { kind: 'user_preference'; wabaId: string; phoneNumberId: string; preference: z.infer<typeof UserPreferenceSchema> }
   | { kind: 'template_status'; wabaId: string; timestamp?: number; template: z.infer<typeof TemplateStatusSchema> }
   | { kind: 'platform_event'; wabaId: string; field: string; summary: Record<string, string | number | boolean | null> }
@@ -347,20 +561,43 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
     const mode = c.req.query('hub.mode')
     const token = c.req.query('hub.verify_token')
     const challenge = c.req.query('hub.challenge')
-    const meta = await getMetaSecrets(c.env).catch(() => null)
-    if (mode === 'subscribe' && token && challenge && meta
-      && (await timingSafeEqualStr(token, meta.verifyToken)))
+    const candidates = await getWebhookMetaCandidates(c.env).catch(() => [])
+    const tokenMatches = token
+      ? await Promise.all(candidates.map(({ meta }) => timingSafeEqualStr(token, meta.verifyToken)))
+      : []
+    if (mode === 'subscribe' && token && challenge && tokenMatches.some(Boolean))
       return c.text(challenge)
     return c.text('forbidden', 403)
   })
   .post('/', async (c) => {
     const body = await readBodyBytes(c, MAX_WEBHOOK_BYTES)
     if (!body.ok) return c.json({ error: body.error }, body.status)
-    const meta = await getMetaSecrets(c.env).catch(() => null)
-    if (!meta) return c.json({ error: 'webhook não configurado' }, 503)
-    const signatureOk = await verifyMetaSignature(
-      meta.appSecret, body.value, c.req.header('x-hub-signature-256') ?? null)
-    if (!signatureOk) return c.json({ error: 'assinatura inválida' }, 401)
+    const candidates = await getWebhookMetaCandidates(c.env).catch(() => [])
+    if (candidates.length === 0) return c.json({ error: 'webhook não configurado' }, 503)
+    let hintedWabaIds: string[] = []
+    try {
+      const hinted = JSON.parse(new TextDecoder().decode(body.value)) as MetaWebhook
+      hintedWabaIds = Array.isArray(hinted.entry)
+        ? hinted.entry.flatMap((entry) => typeof entry.id === 'string' ? [entry.id] : [])
+        : []
+    } catch {
+      // A validação estrutural detalhada ocorre somente depois da assinatura.
+    }
+    const scopedCandidates = hintedWabaIds.length === 0
+      ? candidates
+      : candidates.filter((candidate) => candidate.acceptsAnyWaba
+        || hintedWabaIds.every((wabaId) => candidate.wabaIds.includes(wabaId)))
+    // A ferramenta oficial da Meta assina testes com o App Secret correto,
+    // mas pode usar uma WABA sintética que ainda não existe na instalação.
+    // Nessa situação autenticamos contra os apps conhecidos e encerramos sem
+    // enfileirar o conteúdo. Eventos reais continuam restritos à WABA/canal.
+    const eligibleCandidates = scopedCandidates.length > 0 ? scopedCandidates : candidates
+    const signature = c.req.header('x-hub-signature-256') ?? null
+    const signatureMatches = await Promise.all(eligibleCandidates.map(({ meta }) =>
+      verifyMetaSignature(meta.appSecret, body.value, signature)))
+    if (!signatureMatches.some(Boolean)) return c.json({ error: 'assinatura inválida' }, 401)
+    if (hintedWabaIds.length > 0 && scopedCandidates.length === 0)
+      return c.json({ received: true, events: 0, ignored: 'unregistered_waba' })
 
     let raw: string
     try { raw = new TextDecoder('utf-8', { fatal: true }).decode(body.value) }
@@ -388,10 +625,11 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
         continue
       }
       if (c.env.ENVIRONMENT === 'production'
-        && c.env.META_EXPECTED_WABA_ID && wabaId !== c.env.META_EXPECTED_WABA_ID) {
-        invalidRecognizedEvent = true
-        continue
-      }
+        && c.env.META_EXPECTED_WABA_ID && wabaId !== c.env.META_EXPECTED_WABA_ID
+        && !await whatsappChannelsDb(c.env.DB).hasRegisteredWaba(wabaId)) {
+          invalidRecognizedEvent = true
+          continue
+        }
       for (const change of entry.changes) {
         const field = typeof change.field === 'string' ? change.field : ''
         const value = change.value && typeof change.value === 'object'
@@ -399,7 +637,8 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
         if (!value) {
           if (['messages', 'user_preferences', 'message_template_status_update',
             'message_template_components_update', 'message_template_quality_update',
-            'template_category_update'].includes(field))
+            'template_category_update', 'smb_message_echoes', 'history',
+            'smb_app_state_sync'].includes(field))
             invalidRecognizedEvent = true
           continue
         }
@@ -420,8 +659,11 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
           }
           if (c.env.ENVIRONMENT === 'production' && c.env.META_EXPECTED_PHONE_ID
             && phoneNumberId !== c.env.META_EXPECTED_PHONE_ID) {
-            invalidRecognizedEvent = true
-            continue
+            const channel = await whatsappChannelsDb(c.env.DB).getByPhoneNumberId(phoneNumberId)
+            if (!channel || channel.wabaId !== wabaId || channel.status !== 'active') {
+              invalidRecognizedEvent = true
+              continue
+            }
           }
           for (const candidate of statuses) {
             const parsed = MetaStatusSchema.safeParse(candidate)
@@ -447,6 +689,12 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
           else for (const message of messages) {
             if (!message || typeof message !== 'object') { invalidRecognizedEvent = true; continue }
             const item = message as Record<string, unknown>
+            if (item.type === 'edit' || item.type === 'revoke') {
+              const mutation = extractMessageMutation(item, 'inbound')
+              if (mutation) events.push({ kind: 'message_mutation', wabaId, phoneNumberId, mutation })
+              else invalidRecognizedEvent = true
+              continue
+            }
             if (item.errors !== undefined) {
               if (!Array.isArray(item.errors)
                 || item.errors.length > MAX_ERRORS_PER_CONTAINER) {
@@ -473,6 +721,136 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
               else invalidRecognizedEvent = true
             }
           }
+        } else if (field === 'history') {
+          const metadata = value.metadata && typeof value.metadata === 'object'
+            ? value.metadata as Record<string, unknown> : null
+          const phoneNumberId = typeof metadata?.phone_number_id === 'string'
+            ? metadata.phone_number_id : ''
+          const businessPhone = typeof metadata?.display_phone_number === 'string'
+            ? metadata.display_phone_number : ''
+          const history = Array.isArray(value.history) ? value.history : null
+          const channel = phoneNumberId
+            ? await whatsappChannelsDb(c.env.DB).getByPhoneNumberId(phoneNumberId)
+            : null
+          if (!phoneNumberId || !/^\+?\d{5,32}$/.test(businessPhone) || !history
+            || !channel || channel.wabaId !== wabaId || channel.status !== 'active'
+            || channel.connectionMode !== 'coexistence') {
+            invalidRecognizedEvent = true
+            continue
+          }
+          let historyMessages = 0
+          for (const candidate of history) {
+            if (!candidate || typeof candidate !== 'object') {
+              invalidRecognizedEvent = true
+              continue
+            }
+            const item = candidate as Record<string, unknown>
+            if (item.errors !== undefined) {
+              if (!Array.isArray(item.errors) || item.errors.length < 1
+                || item.errors.length > MAX_ERRORS_PER_CONTAINER) {
+                invalidRecognizedEvent = true
+                continue
+              }
+              for (const errorCandidate of item.errors) {
+                const error = MetaErrorSchema.safeParse(errorCandidate)
+                if (error.success) events.push({ kind: 'history_progress', wabaId, phoneNumberId, error: error.data })
+                else invalidRecognizedEvent = true
+              }
+              continue
+            }
+            const historyMetadata = HistoryMetadataSchema.safeParse(item.metadata)
+            const threads = Array.isArray(item.threads) ? item.threads : null
+            if (!historyMetadata.success || !threads) {
+              invalidRecognizedEvent = true
+              continue
+            }
+            events.push({
+              kind: 'history_progress', wabaId, phoneNumberId,
+              phase: historyMetadata.data.phase,
+              chunkOrder: historyMetadata.data.chunk_order,
+              progress: historyMetadata.data.progress,
+            })
+            for (const threadCandidate of threads) {
+              if (!threadCandidate || typeof threadCandidate !== 'object') {
+                invalidRecognizedEvent = true
+                continue
+              }
+              const thread = threadCandidate as Record<string, unknown>
+              const threadPhone = typeof thread.id === 'string' && /^\+?\d{5,32}$/.test(thread.id)
+                ? thread.id : ''
+              const messages = Array.isArray(thread.messages) ? thread.messages : null
+              if (!threadPhone || !messages) {
+                invalidRecognizedEvent = true
+                continue
+              }
+              historyMessages += messages.length
+              if (historyMessages > MAX_HISTORY_MESSAGES_PER_REQUEST) {
+                invalidRecognizedEvent = true
+                break
+              }
+              for (const messageCandidate of messages) {
+                const message = extractHistoryMessage(messageCandidate, businessPhone, threadPhone)
+                if (message) events.push({
+                  kind: 'history_message', wabaId, phoneNumberId,
+                  phase: historyMetadata.data.phase,
+                  chunkOrder: historyMetadata.data.chunk_order,
+                  progress: historyMetadata.data.progress,
+                  message,
+                })
+                else invalidRecognizedEvent = true
+              }
+            }
+          }
+        } else if (field === 'smb_app_state_sync') {
+          const metadata = value.metadata && typeof value.metadata === 'object'
+            ? value.metadata as Record<string, unknown> : null
+          const phoneNumberId = typeof metadata?.phone_number_id === 'string'
+            ? metadata.phone_number_id : ''
+          const items = Array.isArray(value.state_sync) ? value.state_sync : null
+          const channel = phoneNumberId
+            ? await whatsappChannelsDb(c.env.DB).getByPhoneNumberId(phoneNumberId)
+            : null
+          if (!phoneNumberId || !items || items.length > MAX_EVENTS_PER_REQUEST
+            || !channel || channel.wabaId !== wabaId || channel.status !== 'active'
+            || channel.connectionMode !== 'coexistence') {
+            invalidRecognizedEvent = true
+            continue
+          }
+          for (const candidate of items) {
+            const parsed = AppStateSyncSchema.safeParse(candidate)
+            if (parsed.success)
+              events.push({ kind: 'contact_sync', wabaId, phoneNumberId, item: parsed.data })
+            else invalidRecognizedEvent = true
+          }
+        } else if (field === 'smb_message_echoes') {
+          const metadata = value.metadata && typeof value.metadata === 'object'
+            ? value.metadata as Record<string, unknown> : null
+          const phoneNumberId = typeof metadata?.phone_number_id === 'string'
+            ? metadata.phone_number_id : ''
+          const echoes = Array.isArray(value.message_echoes) ? value.message_echoes : null
+          if (!phoneNumberId || !echoes || echoes.length > MAX_EVENTS_PER_REQUEST) {
+            invalidRecognizedEvent = true
+            continue
+          }
+          const channel = await whatsappChannelsDb(c.env.DB).getByPhoneNumberId(phoneNumberId)
+          if (!channel || channel.wabaId !== wabaId || channel.status !== 'active'
+            || channel.connectionMode !== 'coexistence') {
+            invalidRecognizedEvent = true
+            continue
+          }
+          for (const candidate of echoes) {
+            const item = candidate && typeof candidate === 'object'
+              ? candidate as Record<string, unknown> : null
+            if (item?.type === 'edit' || item?.type === 'revoke') {
+              const mutation = extractMessageMutation(candidate, 'outbound')
+              if (mutation) events.push({ kind: 'message_mutation', wabaId, phoneNumberId, mutation })
+              else invalidRecognizedEvent = true
+            } else {
+              const message = extractEchoMessage(candidate)
+              if (message) events.push({ kind: 'message_echo', wabaId, phoneNumberId, message })
+              else invalidRecognizedEvent = true
+            }
+          }
         } else if (field === 'user_preferences') {
           const metadata = value.metadata && typeof value.metadata === 'object'
             ? value.metadata as Record<string, unknown> : null
@@ -486,8 +864,11 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
           }
           if (c.env.ENVIRONMENT === 'production' && c.env.META_EXPECTED_PHONE_ID
             && phoneNumberId !== c.env.META_EXPECTED_PHONE_ID) {
-            invalidRecognizedEvent = true
-            continue
+            const channel = await whatsappChannelsDb(c.env.DB).getByPhoneNumberId(phoneNumberId)
+            if (!channel || channel.wabaId !== wabaId || channel.status !== 'active') {
+              invalidRecognizedEvent = true
+              continue
+            }
           }
           for (const candidate of preferences) {
             const parsed = UserPreferenceSchema.safeParse(candidate)
@@ -564,13 +945,22 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
             'id', 'flow_id', 'metric', 'message_template_id', 'message_template_name',
             'value', 'threshold', 'client_error_rate', 'endpoint_error_rate',
             'endpoint_latency', 'endpoint_availability',
-            'display_phone_number', 'old_limit', 'current_limit',
+            'display_phone_number', 'phone_number', 'old_limit', 'current_limit',
             'max_daily_conversations_per_business', 'quality_score',
-            'username',
+            'username', 'decision', 'requested_verified_name', 'rejection_reason',
           ]) {
             const item = value[key]
             if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean' || item === null)
               summary[key] = item
+          }
+          const disconnectionInfo = value.disconnection_info
+            && typeof value.disconnection_info === 'object'
+            ? value.disconnection_info as Record<string, unknown> : null
+          if (disconnectionInfo) {
+            const reason = boundedString(disconnectionInfo.reason, 500)
+            const initiatedBy = boundedString(disconnectionInfo.initiated_by, 128)
+            if (reason) summary.disconnection_reason = reason
+            if (initiatedBy) summary.disconnection_initiated_by = initiatedBy
           }
           const tierInfo = value.volume_tier_info && typeof value.volume_tier_info === 'object'
             ? value.volume_tier_info as Record<string, unknown> : null
@@ -587,7 +977,10 @@ export const webhookRoutes = new Hono<{ Bindings: Env }>()
     }
 
     // Não confirma silenciosamente evento reconhecido e malformado: a Meta repetirá.
-    if (events.length > MAX_EVENTS_PER_REQUEST)
+    const regularEvents = events.filter((event) =>
+      event.kind !== 'history_message' && event.kind !== 'history_progress').length
+    if (regularEvents > MAX_EVENTS_PER_REQUEST
+      || events.length > MAX_HISTORY_MESSAGES_PER_REQUEST + MAX_EVENTS_PER_REQUEST)
       return c.json({ error: 'lote Meta excede o limite permitido' }, 400)
     if (invalidRecognizedEvent) return c.json({ error: 'evento Meta inválido' }, 400)
     for (let i = 0; i < events.length; i += 100) {

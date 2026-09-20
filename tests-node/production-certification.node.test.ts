@@ -184,6 +184,16 @@ function verify(state: ReturnType<typeof prepared>, overrides: Record<string, un
 }
 
 describe("certificação integral de produção", () => {
+  it("inclui IDs compostos sem omitir jornadas do gate", () => {
+    const rows = certification.parseJourneyCatalog(CATALOG + "| INST-FORK-01 | Fork | Instalar | /setup | em teste |\n");
+    expect(rows).toHaveLength(5);
+    expect(rows.at(-1)).toMatchObject({ id: "INST-FORK-01", state: "em teste" });
+  });
+
+  it("rejeita IDs duplicados em vez de certificar uma contagem ambígua", () => {
+    expect(() => certification.parseJourneyCatalog(CATALOG + "| AUTH-01 | Auth | Outro | /login | aprovada |\n"))
+      .toThrow("ID de jornada duplicado: AUTH-01");
+  });
   it("aprova somente o pacote completo da mesma versão", () => {
     const state = prepared();
     const result = verify(state);

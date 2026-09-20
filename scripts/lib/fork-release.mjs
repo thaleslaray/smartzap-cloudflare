@@ -20,6 +20,14 @@ export function parseActiveDeploymentVersion(output) {
   return candidates[0].versionId;
 }
 
+export function isMissingWorkerError(error) {
+  const detail = [error?.stderr, error?.stdout, error?.message]
+    .filter(Boolean)
+    .map(String)
+    .join("\n");
+  return /Worker does not exist/i.test(detail) && /(?:code:\s*10007|\[code:\s*10007\])/i.test(detail);
+}
+
 export function buildRollbackCheckpoint({ workerName, databaseName, bookmark, versionId, fromRelease, toRelease }) {
   if (!/^smartzap-[a-f0-9]{8}(?:-staging)?$/.test(workerName)) throw new Error("Worker inválido no checkpoint.");
   if (databaseName !== `${workerName}-db`) throw new Error("D1 não corresponde ao Worker no checkpoint.");
@@ -40,4 +48,17 @@ export function buildRollbackCheckpoint({ workerName, databaseName, bookmark, ve
 export function assertRollbackCheckpoint(value, expectedWorkerName) {
   if (!value || value.schema !== 1 || value.workerName !== expectedWorkerName) throw new Error("O checkpoint não pertence a este deployment.");
   return buildRollbackCheckpoint(value);
+}
+
+export function rollbackReleaseMetadataSql(checkpoint) {
+  const release = checkpoint?.fromRelease;
+  const version = String(release?.version || "");
+  const commit = String(release?.commit || "");
+  const schemaVersion = Number(release?.schemaVersion);
+  const channel = String(release?.channel || "");
+  if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(version)) throw new Error("Versão anterior inválida no checkpoint.");
+  if (!/^[a-f0-9]{7,64}$/i.test(commit)) throw new Error("Commit anterior inválido no checkpoint.");
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 1 || schemaVersion > 999) throw new Error("Schema anterior inválido no checkpoint.");
+  if (!new Set(["stable", "rc", "beta"]).has(channel)) throw new Error("Canal anterior inválido no checkpoint.");
+  return `UPDATE smartzap_release_metadata SET version='${version}', commit_sha='${commit}', schema_version='${schemaVersion}', channel='${channel}', updated_at=datetime('now') WHERE id='current';`;
 }

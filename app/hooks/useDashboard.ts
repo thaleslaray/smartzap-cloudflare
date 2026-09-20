@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ApiError, api } from "../lib/api";
 
 export type DashboardData = {
+  channelId: string | null;
   sent30d: number;
   deliveryRate: number;
   readRate: number;
@@ -67,10 +68,13 @@ export function parseDashboardData(value: unknown): DashboardData {
   };
 }
 
-export function useDashboard() {
+export function useDashboard(channelId?: string) {
   return useQuery({
-    queryKey: ["dashboard"],
+    queryKey: ["dashboard", channelId ?? "all"],
     queryFn: async ({ signal }) =>
-      parseDashboardData(await api<unknown>("/api/dashboard", { signal })),
+      parseDashboardData(await api<unknown>(
+        `/api/dashboard${channelId ? `?channelId=${encodeURIComponent(channelId)}` : ""}`,
+        { signal },
+      )),
   });
 }

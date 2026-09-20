@@ -1,8 +1,9 @@
 import { conversionReconciliationDb, type ReconciliationTrigger } from "../db/conversion-reconciliation";
-import { settingsDb } from "../db/settings";
+import { capiAccountsDb } from "../db/capi-accounts";
+import { whatsappChannelsDb } from "../db/whatsapp-channels";
 import { redactOperationalDetail } from "../domain/redaction";
 import { fetchMetaAdInsights } from "../whatsapp/meta-ads-insights";
-import { getCredentials } from "../whatsapp/credentials";
+import { getCredentialsForChannelId } from "../whatsapp/credentials";
 
 const DEFAULT_LOOKBACK_DAYS = 90;
 const CRON_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -12,7 +13,7 @@ function utcDay(epochMs: number) {
 }
 
 function safeGraphVersion(value: string | undefined) {
-  return value && /^v\d+\.\d+$/.test(value) ? value : "v25.0";
+  return value && /^v\d+\.\d+$/.test(value) ? value : "v26.0";
 }
 
 function safeAdAccountId(value: string | undefined) {
@@ -39,18 +40,31 @@ export async function reconcileMetaConversions(
     force?: boolean;
     now?: number;
     fetcher?: typeof fetch;
+    channelId?: string;
   },
 ): Promise<ConversionReconciliationResult> {
   const now = options.now ?? Date.now();
   const until = utcDay(now);
   const since = utcDay(now - (DEFAULT_LOOKBACK_DAYS - 1) * 86_400_000);
-  const credentials = await getCredentials(env).catch(() => null);
+  const channels = whatsappChannelsDb(env.DB);
+  const channel = options.channelId
+    ? await channels.getById(options.channelId)
+    : await channels.getDefault();
+  const credentials = channel
+    ? await getCredentialsForChannelId(env, channel.id).catch(() => null)
+    : null;
+  let config = channel ? await capiAccountsDb(env.DB).get(channel.accountId) : null;
+  const legacyAdAccountId = safeAdAccountId(env.META_AD_ACCOUNT_ID);
+  if (channel?.isDefault && config && !config.adAccountId && legacyAdAccountId)
+    config = await capiAccountsDb(env.DB).update(channel.accountId, {
+      adAccountId: legacyAdAccountId,
+    });
   const graphVersion = safeGraphVersion(credentials?.graphVersion ?? env.META_GRAPH_VERSION);
-  const adAccountId = safeAdAccountId(env.META_AD_ACCOUNT_ID);
+  const adAccountId = safeAdAccountId(config?.adAccountId ?? undefined);
   const token = credentials?.token.trim() ?? "";
   const db = conversionReconciliationDb(env.DB);
 
-  if (!adAccountId || !token) {
+  if (!channel || !config?.datasetId || !adAccountId || !token) {
     return {
       status: "skipped",
       runId: null,
@@ -64,7 +78,7 @@ export async function reconcileMetaConversions(
   }
 
   if (!options.force) {
-    const lastSuccess = await db.latestSuccessfulRun();
+    const lastSuccess = await db.latestSuccessfulRun(channel!.accountId);
     const completedAt = lastSuccess?.completed_at
       ? Date.parse(`${lastSuccess.completed_at.replace(" ", "T")}Z`)
       : Number.NaN;
@@ -81,9 +95,10 @@ export async function reconcileMetaConversions(
     }
   }
 
-  const datasetId = await settingsDb(env.DB).get("capi_dataset_id");
+  const datasetId = config.datasetId;
   const runId = await db.beginRun({
     trigger: options.trigger,
+    accountId: channel!.accountId,
     graphVersion,
     adAccountId,
     datasetId,

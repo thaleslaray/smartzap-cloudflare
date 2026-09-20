@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { campaignsDb } from "../db/campaigns";
+import { campaignsDb, type Campaign } from "../db/campaigns";
 import { campaignContactsDb } from "../db/campaign-contacts";
 import { templatesDb } from "../db/templates";
 import { resolveAudience } from "../domain/audience";
@@ -14,7 +14,7 @@ import {
 } from "../domain/pilot";
 import { parsePage } from "../domain/pagination";
 import { assertSameOrigin } from "./origin";
-import { getCredentials } from "../whatsapp/credentials";
+import { getCredentials, getCredentialsForChannelId } from "../whatsapp/credentials";
 import { whatsappClient, MetaApiRequestError } from "../whatsapp/client";
 import { probeMeta } from "../whatsapp/health";
 import { redactOperationalDetail } from "../domain/redaction";
@@ -30,6 +30,63 @@ import {
   isSimpleTemplateCategory,
   isSimpleTemplateSendContract,
 } from "../../shared/template-validation";
+import { whatsappChannelsDb } from "../db/whatsapp-channels";
+
+async function monthlyVolumeForCampaign(
+  db: D1Database,
+  channelId: string | null | undefined,
+  category: string | null | undefined,
+  now: Date,
+): Promise<{ values: Record<string, number>; complete: false } | undefined> {
+  if (!channelId) return undefined;
+  const normalizedCategory = String(category ?? '').trim().toUpperCase();
+  if (!['UTILITY', 'AUTHENTICATION', 'AUTHENTICATION_INTERNATIONAL'].includes(normalizedCategory))
+    return undefined;
+  const channel = await whatsappChannelsDb(db).getById(channelId);
+  if (!channel?.billingTimezone || !channel.businessPortfolioId) return undefined;
+  try {
+    const values = await pricingDb(db).monthlyVolumeByMarket({
+      accountId: channel.accountId,
+      category: normalizedCategory,
+      at: now,
+    });
+    return values ? { values, complete: false } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function resolveCampaignPricingCurrency(
+  db: D1Database,
+  channelId: string | null | undefined,
+): Promise<string | undefined> {
+  const settings = settingsDb(db);
+  if (!channelId) return (await settings.get("pricing_currency")) ?? undefined;
+  const channel = await whatsappChannelsDb(db).getById(channelId);
+  if (!channel) return undefined;
+  const scoped = await settings.get(`pricing_currency:${channel.accountId}`);
+  if (scoped) return scoped;
+  const accounts = await db.prepare(
+    "SELECT COUNT(*) AS total FROM whatsapp_accounts",
+  ).first<{ total: number }>();
+  if (Number(accounts?.total ?? 0) <= 1)
+    return (await settings.get("pricing_currency")) ?? undefined;
+  return undefined;
+}
+
+async function templateForCampaign(env: Env, campaign: Campaign) {
+  const channels = whatsappChannelsDb(env.DB);
+  const channel = campaign.channel_id
+    ? await channels.getById(campaign.channel_id)
+    : await channels.getDefault();
+  if (campaign.channel_id && !channel) return null;
+  const accountId = channel?.accountId ?? (await getCredentials(env))?.accountId ?? "";
+  return templatesDb(env.DB).get(
+    campaign.template_name,
+    campaign.template_language,
+    accountId,
+  );
+}
 
 const unsupportedTemplateCategory = {
   error: "templates de autenticação exigem um fluxo OTP próprio e não podem ser enviados por campanhas",
@@ -99,6 +156,7 @@ const createCampaignSchema = z
     template_language: z.string().trim().min(2).max(32).optional(),
     scheduled_at: z.string().datetime().optional(),
     variable_mapping: variableMappingSchema.optional(),
+    channel_id: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 const previewSchema = z.object({ contactId: z.string().uuid() }).strict();
@@ -118,6 +176,7 @@ const campaignListQuerySchema = z.object({
     .optional(),
   folderId: z.string().uuid().optional(),
   tagIds: z.array(z.string().uuid()).max(50).optional(),
+  channelId: z.string().trim().min(1).max(128).optional(),
 });
 const FolderSchema = z
   .object({
@@ -367,10 +426,7 @@ export async function resendSkippedContacts(
       message: "Não há contatos ignorados para reenviar.",
     };
 
-  const template = (await templatesDb(env.DB).get(
-    campaign.template_name,
-    campaign.template_language,
-  )) as TemplateRow | null;
+  const template = (await templateForCampaign(env, campaign)) as TemplateRow | null;
   if (!template) throw new Error("template não encontrado no banco local");
   if (template.status !== "APPROVED")
     throw new Error("template não está aprovado na Meta");
@@ -504,6 +560,16 @@ export async function cancelCampaign(
         error: `campanha em status ${current?.status ?? "desconhecido"} não pode ser cancelada`,
       };
   }
+  await db
+    .prepare(
+      `UPDATE campaign_contacts
+       SET status = 'skipped', error_code = 'CAMPAIGN_CANCELLED',
+           error_detail = 'Campanha cancelada antes do envio.',
+           updated_at = datetime('now')
+       WHERE campaign_id = ?1 AND status IN ('pending', 'sending')`,
+    )
+    .bind(campaign.id)
+    .run();
   // O D1 é a trava terminal; mesmo se terminate falhar, o Workflow checa
   // cancelled a cada batch. Ainda assim, registra a falha para intervenção.
   const workflowId = (await cdb.get(id))?.workflow_id ?? campaign.workflow_id;
@@ -781,6 +847,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
       status: c.req.query("status") || undefined,
       folderId: c.req.query("folderId") || undefined,
       tagIds: c.req.query("tagIds")?.split(",").filter(Boolean) || undefined,
+      channelId: c.req.query("channelId") || undefined,
     });
     if (!query.success) return c.json({ error: "filtros inválidos" }, 400);
     return c.json(
@@ -797,6 +864,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
       status: c.req.query("status") || undefined,
       folderId: c.req.query("folderId") || undefined,
       tagIds: c.req.query("tagIds")?.split(",").filter(Boolean) || undefined,
+      channelId: c.req.query("channelId") || undefined,
     });
     if (!query.success) return c.json({ error: "filtros inválidos" }, 400);
     const result = await campaignsDb(c.env.DB).list({
@@ -813,12 +881,29 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
     if (!raw.ok) return c.json({ error: raw.error }, raw.status);
     const body = createCampaignSchema.safeParse(raw.value);
     if (!body.success) return c.json({ error: "payload inválido" }, 400);
+    const channelRepository = whatsappChannelsDb(c.env.DB);
+    const activeChannels = (await channelRepository.list()).filter((channel) => channel.status === "active");
+    const selectedChannel = body.data.channel_id
+      ? await channelRepository.getById(body.data.channel_id)
+      : activeChannels.length === 1
+        ? activeChannels[0]
+        : null;
+    if (body.data.channel_id && (!selectedChannel || selectedChannel.status !== "active"))
+      return c.json({
+        error: "o canal remetente selecionado não está ativo",
+        code: "CAMPAIGN_CHANNEL_REQUIRED",
+      }, 409);
+    if (!body.data.channel_id && activeChannels.length > 1)
+      return c.json({
+        error: "selecione explicitamente o número remetente",
+        code: "CAMPAIGN_CHANNEL_REQUIRED",
+      }, 409);
     const tdb = templatesDb(c.env.DB);
     let template = body.data.template_language
-      ? await tdb.get(body.data.template_name, body.data.template_language)
+      ? await tdb.get(body.data.template_name, body.data.template_language, selectedChannel?.accountId)
       : null;
     if (!body.data.template_language) {
-      const variants = await tdb.listByName(body.data.template_name);
+      const variants = await tdb.listByName(body.data.template_name, selectedChannel?.accountId);
       if (variants.length > 1)
         return c.json(
           {
@@ -875,6 +960,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
       variable_mapping_json: body.data.variable_mapping
         ? JSON.stringify(body.data.variable_mapping)
         : undefined,
+      channel_id: selectedChannel?.id,
     });
     return c.json(campaign, 201);
   })
@@ -943,10 +1029,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
     const statusCounts = await campaignContactsDb(c.env.DB).countByStatus(
       campaign.id,
     );
-    const template = (await templatesDb(c.env.DB).get(
-      campaign.template_name,
-      campaign.template_language,
-    )) as TemplateRow | null;
+    const template = (await templateForCampaign(c.env, campaign)) as TemplateRow | null;
     let phones = (
       await c.env.DB.prepare(
         "SELECT phone FROM campaign_contacts WHERE campaign_id=?1 ORDER BY rowid",
@@ -970,22 +1053,24 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
         // estiver corrompido; nesse caso, pricing permanece indisponível.
       }
     }
-    const pricingCurrency = await settingsDb(c.env.DB).get("pricing_currency");
+    const pricingCurrency = await resolveCampaignPricingCurrency(
+      c.env.DB, campaign.channel_id,
+    );
     const rateCards = await pricingDb(c.env.DB).activeRateCards(
       new Date().toISOString().slice(0, 10),
-      pricingCurrency ?? undefined,
+      pricingCurrency,
     );
     const now = new Date();
-    const monthlyVolumeByMarket = await pricingDb(c.env.DB).monthlyVolumeByMarket(
-      Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000),
-      Math.floor(now.getTime() / 1000),
+    const monthlyVolume = await monthlyVolumeForCampaign(
+      c.env.DB, campaign.channel_id, template?.category, now,
     );
     const cost = estimateCampaignCost({
       category: template?.category,
       phones,
       rateCards,
-      monthlyVolumeByMarket,
-      currency: pricingCurrency ?? undefined,
+      monthlyVolumeByMarket: monthlyVolume?.values,
+      monthlyVolumeComplete: monthlyVolume?.complete,
+      currency: pricingCurrency,
     });
     const confirmed = await pricingDb(c.env.DB).latestConfirmedCampaignCost(campaign.id);
     return c.json({
@@ -1083,10 +1168,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
     if (!body.success) return c.json({ error: "contato inválido" }, 400);
     const contact = await loadRenderContact(c.env.DB, body.data.contactId);
     if (!contact) return c.json({ error: "contato não encontrado" }, 404);
-    const template = (await templatesDb(c.env.DB).get(
-      campaign.template_name,
-      campaign.template_language,
-    )) as TemplateRow | null;
+    const template = (await templateForCampaign(c.env, campaign)) as TemplateRow | null;
     if (!template) return c.json({ error: "template não encontrado" }, 409);
     const mapping = campaign.variable_mapping_json
       ? JSON.parse(campaign.variable_mapping_json)
@@ -1136,26 +1218,25 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
       );
     }
     const { eligible, skipped } = audience;
-    const template = (await templatesDb(c.env.DB).get(
-      campaign.template_name,
-      campaign.template_language,
-    )) as TemplateRow | null;
-    const pricingCurrency = await settingsDb(c.env.DB).get("pricing_currency");
+    const template = (await templateForCampaign(c.env, campaign)) as TemplateRow | null;
+    const pricingCurrency = await resolveCampaignPricingCurrency(
+      c.env.DB, campaign.channel_id,
+    );
     const rateCards = await pricingDb(c.env.DB).activeRateCards(
       new Date().toISOString().slice(0, 10),
-      pricingCurrency ?? undefined,
+      pricingCurrency,
     );
     const now = new Date();
-    const monthlyVolumeByMarket = await pricingDb(c.env.DB).monthlyVolumeByMarket(
-      Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000),
-      Math.floor(now.getTime() / 1000),
+    const monthlyVolume = await monthlyVolumeForCampaign(
+      c.env.DB, campaign.channel_id, template?.category, now,
     );
     const cost = estimateCampaignCost({
       category: template?.category,
       phones: eligible.map((recipient) => recipient.phone),
       rateCards,
-      monthlyVolumeByMarket,
-      currency: pricingCurrency ?? undefined,
+      monthlyVolumeByMarket: monthlyVolume?.values,
+      monthlyVolumeComplete: monthlyVolume?.complete,
+      currency: pricingCurrency,
     });
     await pricingDb(c.env.DB).saveCampaignEstimate(campaign.id, cost);
     return c.json({ recipients: eligible.length, skipped, ...cost });
@@ -1178,10 +1259,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
         400,
       );
     }
-    const template = (await templatesDb(c.env.DB).get(
-      campaign.template_name,
-      campaign.template_language,
-    )) as TemplateRow | null;
+    const template = (await templateForCampaign(c.env, campaign)) as TemplateRow | null;
     if (!template) return c.json({ error: "template não encontrado" }, 409);
     const mapping = campaign.variable_mapping_json
       ? JSON.parse(campaign.variable_mapping_json)
@@ -1351,7 +1429,9 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
         ? storedAudience
         : requested;
     if (!body.success) return c.json({ error: "audiência inválida" }, 400);
-    const creds = await getCredentials(c.env);
+    const creds = campaign.channel_id
+      ? await getCredentialsForChannelId(c.env, campaign.channel_id)
+      : await getCredentials(c.env);
     if (!creds?.wabaId)
       return c.json({ error: "credenciais Meta não configuradas" }, 503);
     const meta = await probeMeta(creds);
@@ -1371,6 +1451,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
     try {
       await templatesDb(c.env.DB).replaceFromMeta(
         await whatsappClient(creds).fetchTemplates(creds.wabaId),
+        creds.accountId,
       );
     } catch (error) {
       const detail =
@@ -1385,6 +1466,7 @@ export const campaignsRoutes = new Hono<{ Bindings: Env }>()
     const liveTemplate = (await templatesDb(c.env.DB).get(
       campaign.template_name,
       campaign.template_language,
+      creds.accountId,
     )) as TemplateRow | null;
     if (!liveTemplate || liveTemplate.status !== "APPROVED")
       return c.json({ error: "template não está aprovado na Meta" }, 409);

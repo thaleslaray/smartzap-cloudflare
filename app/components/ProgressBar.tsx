@@ -9,7 +9,7 @@ export function ProgressBar({
   return (
     <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
       <div
-        className={`h-full rounded-full bg-primary-500 transition-[width] duration-500 ${animated ? 'sz-stripes-fill' : ''}`}
+        className={`h-full rounded-full bg-primary-500 transition-[width] duration-200 ${animated ? 'sz-stripes-fill' : ''}`}
         style={{ width: `${pct}%` }}
       />
     </div>

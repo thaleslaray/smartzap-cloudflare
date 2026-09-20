@@ -33,8 +33,10 @@ const Forms = lazy(() => import("./pages/Forms"));
 const FlowBuilderHome = lazy(() => import("./pages/FlowBuilderHome"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 const Legal = lazy(() => import("./pages/Legal"));
+const LegalEn = lazy(() => import("./pages/LegalEn"));
 const Installer = lazy(() => import("./pages/Installer"));
 const Setup = lazy(() => import("./pages/Setup"));
+const Landing = lazy(() => import("./pages/Landing"));
 
 const loading = <div className="flex min-h-[40vh] items-center justify-center text-sm text-[var(--ds-text-muted)]">Carregando…</div>;
 
@@ -52,13 +54,15 @@ function AuthedApp() {
   });
   if (setupGate.isLoading) return loading;
   if (setupGate.isError)
-    return <div className="flex min-h-screen items-center justify-center px-6 text-center text-sm text-red-300">Não foi possível verificar a instalação. Recarregue a página ou confira as migrações do D1.</div>;
+    return <div className="flex min-h-screen items-center justify-center px-6 text-center text-sm text-red-300">Não foi possível verificar a instalação. Recarregue a página e tente novamente.</div>;
   if (setupGate.data?.required && !setupGate.data.complete && location.pathname !== "/setup")
     return <Navigate to="/setup" replace />;
+  if (setupGate.data?.required && setupGate.data.complete && location.pathname === "/setup")
+    return <Navigate to="/dashboard" replace />;
   return (
     <Routes>
-      <Route element={<Shell />}>
-        <Route index element={<Dashboard />} />
+      <Route element={<Shell setupOnly={Boolean(setupGate.data?.required && !setupGate.data.complete)} />}>
+        <Route path="dashboard" element={<Dashboard />} />
         <Route path="campaigns" element={<Campaigns />} />
         <Route path="campaigns/new" element={<CampaignNew />} />
         <Route path="campaigns/:id" element={<CampaignDetail />} />
@@ -107,10 +111,18 @@ export default function App() {
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <Suspense fallback={loading}><Routes>
+          <Route path="/" element={<Landing />} />
+          <Route path="/en" element={<Landing />} />
           <Route path="/login" element={<Login />} />
           <Route path="/install" element={<Installer />} />
           <Route path="/privacy" element={<Legal />} />
+          <Route path="/terms" element={<Legal />} />
           <Route path="/data-deletion" element={<Legal />} />
+          <Route path="/support" element={<Legal />} />
+          <Route path="/en/privacy" element={<LegalEn />} />
+          <Route path="/en/terms" element={<LegalEn />} />
+          <Route path="/en/data-deletion" element={<LegalEn />} />
+          <Route path="/en/support" element={<LegalEn />} />
           <Route path="/f/:slug" element={<PublicForm />} />
           <Route path="/atendimento" element={<AttendantPortal />} />
           <Route

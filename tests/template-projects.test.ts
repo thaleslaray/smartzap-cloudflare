@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const AUTH = { "x-api-key": "dev-api-key", "content-type": "application/json" };
 const api = (path: string, init: RequestInit = {}) =>
   SELF.fetch(`https://x.com${path}`, { ...init, headers: { ...AUTH, ...init.headers } });
-const createProject = async (suffix = crypto.randomUUID()) => {
-  const response = await api("/api/template-projects", {
+const createProject = async (suffix: string = crypto.randomUUID(), channelId = "") => {
+  const response = await api(`/api/template-projects${channelId ? `?channelId=${encodeURIComponent(channelId)}` : ""}`, {
     method: "POST",
     body: JSON.stringify({ title: `AUTOQA Projeto ${suffix}`, strategy: "utility", source: "manual" }),
   });
@@ -41,6 +41,54 @@ describe("Projetos/Fábrica — contratos e integridade", () => {
     const list = (await (await api("/api/template-projects")).json()) as { items: Array<{ id: string }> };
     expect(list.items.some((item) => item.id === project.id)).toBe(true);
     expect((await api(`/api/template-projects/${project.id}`)).status).toBe(200);
+  });
+
+  it("isola o projeto no canal escolhido e publica na WABA persistida", async () => {
+    const suffix = Date.now().toString().slice(-8);
+    const accountId = `project_account_${suffix}`;
+    const channelId = `project_channel_${suffix}`;
+    const wabaId = `91${suffix}`;
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES(?1,?2,'meta_credentials')",
+      ).bind(accountId, wabaId),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status) VALUES(?1,?2,?3,'active')",
+      ).bind(channelId, accountId, `81${suffix}`),
+    ]);
+    const project = await createProject(`canal_${suffix}`, channelId);
+    try {
+      expect(await env.DB.prepare(
+        "SELECT channel_id FROM template_projects WHERE id=?1",
+      ).bind(project.id).first()).toEqual({ channel_id: channelId });
+      const defaultList = await (await api("/api/template-projects")).json() as {
+        items: Array<{ id: string }>;
+      };
+      expect(defaultList.items.map((item) => item.id)).not.toContain(project.id);
+      const selectedList = await (await api(
+        `/api/template-projects?channelId=${channelId}`,
+      )).json() as { items: Array<{ id: string }> };
+      expect(selectedList.items.map((item) => item.id)).toContain(project.id);
+
+      const item = await createItem(project.id);
+      const fetchMock = vi.fn(async (url: string | URL) => {
+        expect(String(url)).toContain(`/${wabaId}/message_templates`);
+        return Response.json({ id: `meta-${suffix}`, status: "PENDING" });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const submitted = await api(`/api/template-projects/${project.id}/submit`, {
+        method: "POST",
+        body: JSON.stringify({ itemIds: [item.id] }),
+      });
+      expect(submitted.status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledOnce();
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM template_projects WHERE id=?1").bind(project.id),
+        env.DB.prepare("DELETE FROM whatsapp_channels WHERE id=?1").bind(channelId),
+        env.DB.prepare("DELETE FROM whatsapp_accounts WHERE id=?1").bind(accountId),
+      ]);
+    }
   });
 
   it("renomeia projeto legado bypass sem reativar criação bypass", async () => {

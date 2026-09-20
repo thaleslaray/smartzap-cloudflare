@@ -4,7 +4,7 @@ import { campaignsDb } from '../db/campaigns'
 import { campaignContactsDb } from '../db/campaign-contacts'
 import { whatsappClient } from '../whatsapp/client'
 import { mapWhatsAppError } from '../whatsapp/errors'
-import { getCredentials, type Credentials } from '../whatsapp/credentials'
+import { getCredentials, getCredentialsForChannelId, type Credentials } from '../whatsapp/credentials'
 import { broadcastToHub } from '../api/realtime'
 import { settingsDb } from '../db/settings'
 import { templatesDb } from '../db/templates'
@@ -31,12 +31,14 @@ export function nextBatchPlan(counters: { pending: number }, batchSize: number):
  */
 export async function loadSendConfig(
   env: Env, campaignId: string,
-): Promise<{ rate: number; total: number } | null> {
+): Promise<{ rate: number; total: number; channelId: string | null } | null> {
   const cdb = campaignsDb(env.DB)
   const campaign = await cdb.get(campaignId)
   if (!campaign) throw new NonRetryableError('campanha não existe')
   if (campaign.status === 'cancelled') return null
-  const creds = await getCredentials(env)
+  const creds = campaign.channel_id
+    ? await getCredentialsForChannelId(env, campaign.channel_id)
+    : await getCredentials(env)
   if (!creds) throw new NonRetryableError('credenciais Meta ausentes')
   if (!creds.wabaId) throw new NonRetryableError('WABA ID ausente')
   const meta = await probeMeta(creds)
@@ -56,7 +58,7 @@ export async function loadSendConfig(
   if (campaign.status !== 'paused') await cdb.setStatus(campaignId, 'sending')
   // Nunca retorne credenciais daqui: o resultado de step.do fica persistido no
   // histórico do Workflow e pode ser consultado pelas ferramentas da Cloudflare.
-  return { rate, total: campaign.total }
+  return { rate, total: campaign.total, channelId: campaign.channel_id ?? null }
 }
 
 export async function finalizeWorkflowFailure(
@@ -151,7 +153,7 @@ export async function sendCampaignBatch(
   // templates sem variáveis são suportados (templates com {{1}} retornam 132000).
   // templatesDb.get devolve a linha com tipagem frouxa — castamos para ler o idioma.
   const template = (await templatesDb(env.DB).get(
-    campaign.template_name, campaign.template_language,
+    campaign.template_name, campaign.template_language, creds.accountId ?? '',
   )) as {
     language: string; status: string; quality_score?: string | null
   } | null
@@ -295,6 +297,7 @@ export async function sendCampaignBatch(
       if (info.critical) {
         if (result.code === 132015 || result.code === 132016) {
           await templatesDb(env.DB).setStatusFromWebhook({
+            accountId: creds.accountId,
             name: campaign.template_name,
             language: campaign.template_language,
             status: result.code === 132015 ? 'PAUSED' : 'DISABLED',
@@ -358,7 +361,9 @@ export class CampaignSendWorkflow extends WorkflowEntrypoint<Env, CampaignWorkfl
           async () => {
             // Carregadas dentro da execução da etapa, usadas apenas em memória e
             // nunca incluídas no valor serializado pelo Workflow.
-            const creds = await getCredentials(this.env)
+            const creds = config.channelId
+              ? await getCredentialsForChannelId(this.env, config.channelId)
+              : await getCredentials(this.env)
             if (!creds?.wabaId) throw new NonRetryableError('credenciais Meta ausentes')
             return sendCampaignBatch(this.env, campaignId, creds, config.rate)
           })

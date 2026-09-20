@@ -6,7 +6,7 @@
  * Rotas dinâmicas válidas ficam separadas porque dependem de fixtures.
  */
 export const authenticatedOperationalRoutes = [
-  "/",
+  "/dashboard",
   "/campaigns",
   "/campaigns/new",
   "/contacts",
@@ -34,8 +34,16 @@ export const authenticatedOperationalRoutes = [
 
 /** Rotas públicas estáticas que não podem exigir sessão. */
 export const publicStaticRoutes = [
+  "/",
+  "/en",
   "/privacy",
+  "/terms",
   "/data-deletion",
+  "/support",
+  "/en/privacy",
+  "/en/terms",
+  "/en/data-deletion",
+  "/en/support",
 ] as const;
 
 /** Instalador público, com contrato próprio e sem conteúdo jurídico obrigatório. */

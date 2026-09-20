@@ -184,12 +184,12 @@ export default function AIAgents() {
           {agents.data?.items.map((agent) => (
             <div
               key={agent.id}
-              className={`relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/80 transition-all duration-300 ${
+              className={`relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/80 transition-all duration-200 ${
                 !agent.active ? "opacity-60" : ""
               }`}
             >
               {agent.active && (
-                <div className="absolute inset-x-0 bottom-0 h-[2px] bg-gradient-to-r from-primary-500/80 via-primary-400 to-primary-500/80" />
+                <div className="absolute inset-x-0 bottom-0 h-[2px] bg-primary-400" />
               )}
               <div className="p-5">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -566,7 +566,7 @@ function AgentEditor({
                   Configuração RAG
                 </p>
                 <p className="mt-0.5 text-xs text-zinc-500">
-                  Workers AI • similaridade {ragThreshold.toFixed(2)} • {ragMaxResults} fontes
+                  AI Search • similaridade {ragThreshold.toFixed(2)} • {ragMaxResults} fontes
                 </p>
               </div>
               <FileText className="h-4 w-4 text-primary-400 transition-transform group-open:rotate-90" />

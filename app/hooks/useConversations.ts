@@ -22,6 +22,7 @@ export type Conversation = {
   human_mode_expires_at?: number | null;
   ai_agent_id?: string | null;
   ai_agent_name?: string | null;
+  channel_id?: string | null;
 };
 
 export type ConversationMessage = {
@@ -33,6 +34,8 @@ export type ConversationMessage = {
   meta_timestamp: number;
   read_at: string | null;
   received_at: string;
+  edited_at: number | null;
+  revoked_at: number | null;
   delivery_status: "accepted" | "sent" | "delivered" | "read" | "failed" | null;
 };
 
@@ -43,12 +46,14 @@ export function useConversations(
     status?: "open" | "closed";
     mode?: "human" | "bot";
     labelId?: string;
+    channelId?: string;
   } = {},
 ) {
   const params = new URLSearchParams({ q, page: String(page) });
   if (filters.status) params.set("status", filters.status);
   if (filters.mode) params.set("mode", filters.mode);
   if (filters.labelId) params.set("labelId", filters.labelId);
+  if (filters.channelId) params.set("channelId", filters.channelId);
   return useQuery({
     queryKey: [
       "conversations",
@@ -58,6 +63,7 @@ export function useConversations(
       filters.status,
       filters.mode,
       filters.labelId,
+      filters.channelId,
     ],
     queryFn: () =>
       api<{ items: Conversation[]; total: number }>(
@@ -376,11 +382,15 @@ export type InboxTemplate = {
   simpleSendSupported?: boolean;
 };
 
-export function useInboxTemplates() {
+export function useInboxTemplates(channelId?: string | null) {
   return useQuery({
-    queryKey: ["inbox", "templates"],
+    queryKey: ["inbox", "templates", channelId ?? "default"],
     queryFn: async () => {
-      const result = await api<{ items: InboxTemplate[] }>("/api/templates");
+      const result = await api<{ items: InboxTemplate[] }>(
+        channelId
+          ? `/api/templates?channelId=${encodeURIComponent(channelId)}`
+          : "/api/templates",
+      );
       return {
         items: result.items.filter(
           (item) =>

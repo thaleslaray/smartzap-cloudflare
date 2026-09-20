@@ -1,4 +1,31 @@
-const INSTANCE_ID = 'smartzap-knowledge'
+export const AI_SEARCH_INSTANCE_ID = 'smartzap-knowledge-v2'
+export const AI_SEARCH_EMBEDDING_MODEL = '@cf/baai/bge-m3'
+export type KnowledgeIndexConfig = {
+  instanceId: string
+  embeddingModel: string
+  rollbackMode: boolean
+}
+
+export const DEFAULT_KNOWLEDGE_INDEX_CONFIG: KnowledgeIndexConfig = {
+  instanceId: AI_SEARCH_INSTANCE_ID,
+  embeddingModel: AI_SEARCH_EMBEDDING_MODEL,
+  rollbackMode: false,
+}
+
+/**
+ * A instância ativa faz parte da configuração da release, não do código
+ * compilado. Isso permite promover o índice blue/green e voltar ao anterior
+ * sem publicar um bundle diferente ou depender de uma versão antiga.
+ */
+export function knowledgeIndexConfig(
+  env: Pick<SmartZapEnv, 'AI_SEARCH_INSTANCE_ID' | 'AI_SEARCH_EMBEDDING_MODEL' | 'AI_SEARCH_ROLLBACK_MODE'>,
+): KnowledgeIndexConfig {
+  return {
+    instanceId: env.AI_SEARCH_INSTANCE_ID?.trim() || AI_SEARCH_INSTANCE_ID,
+    embeddingModel: env.AI_SEARCH_EMBEDDING_MODEL?.trim() || AI_SEARCH_EMBEDDING_MODEL,
+    rollbackMode: env.AI_SEARCH_ROLLBACK_MODE?.trim().toLowerCase() === 'true',
+  }
+}
 const MAX_DOCUMENT_CHARS = 500_000
 
 // O parser de PDF só é usado para extrair texto, mas a distribuição legado do
@@ -63,8 +90,12 @@ type AiSearchInstance = {
   }
   search(input: unknown): Promise<unknown>
   update?(input: unknown): Promise<unknown>
+  info?(): Promise<{ id?: string; status?: string; embedding_model?: string }>
 }
-type AiSearchNamespace = { get(id: string): AiSearchInstance; create(input: { id: string }): Promise<AiSearchInstance> }
+type AiSearchNamespace = {
+  get(id: string): AiSearchInstance
+  create(input: { id: string; embedding_model?: string; index_method?: { vector?: boolean; keyword?: boolean }; fusion_method?: 'rrf' | 'max' }): Promise<AiSearchInstance>
+}
 
 function indexFileName(name: string, documentId?: string, mimeType = 'text/markdown') {
   // O Items API determina o parser pelo sufixo do arquivo. O formulário de
@@ -97,21 +128,70 @@ export async function sha256(value: string): Promise<string> {
   return [...new Uint8Array(hash)].map((part) => part.toString(16).padStart(2, '0')).join('')
 }
 
-async function instance(binding: unknown): Promise<AiSearchInstance> {
+async function instance(
+  binding: unknown,
+  config: KnowledgeIndexConfig = DEFAULT_KNOWLEDGE_INDEX_CONFIG,
+): Promise<AiSearchInstance> {
   const namespace = binding as AiSearchNamespace | undefined
   if (!namespace || typeof namespace.get !== 'function' || typeof namespace.create !== 'function')
     throw new Error('AI Search indisponível')
   // create é idempotente no nosso adaptador: se a instância já existir, a API
   // rejeita e passamos a usar a existente. Assim o primeiro upload não depende
   // de uma etapa manual escondida no dashboard.
-  try { return await namespace.create({ id: INSTANCE_ID }) }
-  catch { return namespace.get(INSTANCE_ID) }
+  try {
+    return await namespace.create({
+      id: config.instanceId,
+      embedding_model: config.embeddingModel,
+      index_method: { vector: true, keyword: true },
+      fusion_method: 'rrf',
+    })
+  } catch {
+    return namespace.get(config.instanceId)
+  }
+}
+
+export async function knowledgeSearchHealth(
+  binding: unknown,
+  config: KnowledgeIndexConfig = DEFAULT_KNOWLEDGE_INDEX_CONFIG,
+): Promise<{
+  configured: boolean
+  ready: boolean
+  instanceId: string
+  embeddingModel: string
+  actualEmbeddingModel: string | null
+  status: string | null
+}> {
+  try {
+    const searchInstance = await instance(binding, config)
+    const info = searchInstance.info ? await searchInstance.info() : null
+    const actualEmbeddingModel = typeof info?.embedding_model === 'string'
+      ? info.embedding_model
+      : null
+    return {
+      configured: true,
+      ready: actualEmbeddingModel === null || actualEmbeddingModel === config.embeddingModel,
+      instanceId: config.instanceId,
+      embeddingModel: config.embeddingModel,
+      actualEmbeddingModel,
+      status: typeof info?.status === 'string' ? info.status : null,
+    }
+  } catch {
+    return {
+      configured: false,
+      ready: false,
+      instanceId: config.instanceId,
+      embeddingModel: config.embeddingModel,
+      actualEmbeddingModel: null,
+      status: null,
+    }
+  }
 }
 
 export async function uploadKnowledgeDocument(
   binding: unknown, name: string, content: string, documentId?: string, mimeType?: string,
+  config: KnowledgeIndexConfig = DEFAULT_KNOWLEDGE_INDEX_CONFIG,
 ) {
-  const searchInstance = await instance(binding)
+  const searchInstance = await instance(binding, config)
   // O campo precisa estar registrado no índice para que o filtro por agente
   // seja aplicado pelo Vectorize; metadado apenas armazenado não é filtrável.
   if (documentId && searchInstance.update)
@@ -142,8 +222,9 @@ export async function uploadKnowledgeDocument(
 export async function knowledgeDocumentIndexStatus(
   binding: unknown,
   itemId: string,
+  config: KnowledgeIndexConfig = DEFAULT_KNOWLEDGE_INDEX_CONFIG,
 ): Promise<'ready' | 'indexing' | 'failed'> {
-  const items = (await instance(binding)).items
+  const items = (await instance(binding, config)).items
   if (!items.get) throw new Error('AI Search não oferece consulta de item')
   const item = await items.get(itemId).info()
   if (item.status === 'completed') return 'ready'
@@ -151,9 +232,13 @@ export async function knowledgeDocumentIndexStatus(
   return 'indexing'
 }
 
-export async function deleteKnowledgeDocument(binding: unknown, itemId: string): Promise<void> {
+export async function deleteKnowledgeDocument(
+  binding: unknown,
+  itemId: string,
+  config: KnowledgeIndexConfig = DEFAULT_KNOWLEDGE_INDEX_CONFIG,
+): Promise<void> {
   try {
-    await (await instance(binding)).items.delete(itemId)
+    await (await instance(binding, config)).items.delete(itemId)
   } catch (error) {
     const name = error && typeof error === 'object' && 'name' in error
       ? String(error.name)
@@ -171,7 +256,12 @@ export async function deleteKnowledgeDocument(binding: unknown, itemId: string):
 export async function searchKnowledge(
   binding: unknown,
   query: string,
-  options: { maxResults?: number; scoreThreshold?: number; documentIds?: string[] } = {},
+  options: {
+    maxResults?: number
+    scoreThreshold?: number
+    documentIds?: string[]
+    indexConfig?: KnowledgeIndexConfig
+  } = {},
 ): Promise<unknown> {
   const maxResults = Math.max(1, Math.min(20, Math.trunc(options.maxResults ?? 5)))
   // O AI Search adota 0,4 como limiar padrão. Manter esse valor evita que
@@ -181,7 +271,7 @@ export async function searchKnowledge(
   const documentIds = Array.isArray(options.documentIds)
     ? options.documentIds.slice(0, 500)
     : undefined
-  return (await instance(binding)).search({
+  return (await instance(binding, options.indexConfig)).search({
     messages: [{ role: 'user', content: query }],
     ai_search_options: {
       retrieval: {
@@ -194,14 +284,18 @@ export async function searchKnowledge(
 }
 
 export async function agentKnowledgeDocumentIds(
-  db: D1Database, agentId: string,
+  db: D1Database,
+  agentId: string,
+  config: KnowledgeIndexConfig = DEFAULT_KNOWLEDGE_INDEX_CONFIG,
 ): Promise<string[]> {
   return (await db.prepare(
     `SELECT d.id FROM ai_agent_documents ad
      JOIN knowledge_documents d ON d.id=ad.document_id
      WHERE ad.agent_id=?1 AND d.status='ready'
+       AND (?4=1 OR (d.ai_search_instance_id=?2 AND d.ai_search_embedding_model=?3))
      ORDER BY d.created_at,d.id LIMIT 500`,
-  ).bind(agentId).all<{ id: string }>()).results.map((row) => row.id)
+  ).bind(agentId, config.instanceId, config.embeddingModel, config.rollbackMode ? 1 : 0)
+    .all<{ id: string }>()).results.map((row) => row.id)
 }
 
 export function extractKnowledgeSources(result: unknown): string[] {

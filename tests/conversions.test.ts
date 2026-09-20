@@ -1,17 +1,21 @@
 import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { conversionsDb } from "../src/db/conversions";
+import { capiAccountsDb } from "../src/db/capi-accounts";
 import { settingsDb } from "../src/db/settings";
+import { whatsappChannelsDb } from "../src/db/whatsapp-channels";
 import { handleConversionQueueMessage } from "../src/queue/conversion-consumer";
 import { isConversionQueue, processConversionMessages } from "../src";
 
-async function fixture() {
+async function fixture(options?: { wabaId?: string; phoneNumberId?: string }) {
   const contactId = crypto.randomUUID();
   const conversationId = crypto.randomUUID();
   const messageId = `wamid.ctwa.${crypto.randomUUID()}`;
   const attributionId = crypto.randomUUID();
-  const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 10);
-  const phone = `+55119${suffix.replace(/[^0-9]/g, "1").padEnd(8, "1").slice(0, 8)}`;
+  const subscriber = String(
+    crypto.getRandomValues(new Uint32Array(1))[0] % 100_000_000,
+  ).padStart(8, "0");
+  const phone = `+55119${subscriber}`;
   const waId = phone.slice(1);
   await env.DB.batch([
     env.DB.prepare(
@@ -23,8 +27,8 @@ async function fixture() {
   ]);
   const attribution = await conversionsDb(env.DB).upsertAttribution({
     conversationId,
-    wabaId: "22222",
-    phoneNumberId: "11111",
+    wabaId: options?.wabaId ?? "22222",
+    phoneNumberId: options?.phoneNumberId ?? "11111",
     sourceMessageId: messageId,
     ctwaClid: `clid-${crypto.randomUUID()}`,
     sourceId: "120000000001",
@@ -54,9 +58,47 @@ async function createLead() {
   return { ...item, created };
 }
 
+async function configureCapiForDefault(input?: { enabled?: boolean; datasetId?: string }) {
+  const channel = await whatsappChannelsDb(env.DB).getDefault();
+  if (!channel) throw new Error("canal padrão ausente no fixture CAPI");
+  return capiAccountsDb(env.DB).update(channel.accountId, {
+    enabled: input?.enabled ?? true,
+    datasetId: input?.datasetId ?? "555555555555555",
+    datasetVerifiedAt: new Date().toISOString(),
+  });
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe("persistência e entrega de conversões", () => {
+  it("isola o resumo agregado pela WABA selecionada", async () => {
+    const first = await fixture({ wabaId: "22222", phoneNumberId: "11111" });
+    const second = await fixture({ wabaId: "33333", phoneNumberId: "33333" });
+    await conversionsDb(env.DB).createEvent({
+      conversationId: first.conversationId,
+      datasetId: "555555555555555",
+      createdBy: "test",
+      payload: {
+        requestKey: crypto.randomUUID(), attributionId: first.attributionId,
+        eventName: "LeadSubmitted", businessObjectType: "lead", businessObjectId: crypto.randomUUID(),
+      },
+    });
+    await conversionsDb(env.DB).createEvent({
+      conversationId: second.conversationId,
+      datasetId: "666666666666666",
+      createdBy: "test",
+      payload: {
+        requestKey: crypto.randomUUID(), attributionId: second.attributionId,
+        eventName: "Purchase", businessObjectType: "order", businessObjectId: crypto.randomUUID(),
+        value: 123.45, currency: "BRL",
+      },
+    });
+    const firstSummary = await conversionsDb(env.DB).summary(30, "22222");
+    const secondSummary = await conversionsDb(env.DB).summary(30, "33333");
+    expect(firstSummary.totals).toMatchObject({ total: 1, leads: 1, purchases: 0 });
+    expect(secondSummary.totals).toMatchObject({ total: 1, leads: 0, purchases: 1 });
+  });
+
   it("roteia a Queue dedicada e respeita ack/retry por mensagem", async () => {
     expect(isConversionQueue({ CAPI_QUEUE_NAME: "meta-conversions-staging" }, "meta-conversions-staging")).toBe(true);
     expect(isConversionQueue({}, "meta-conversions")).toBe(true);
@@ -283,6 +325,7 @@ describe("persistência e entrega de conversões", () => {
       settings.set("capi_dataset_id", "555555555555555"),
       settings.set("capi_dataset_verified_waba_id", "22222"),
     ]);
+    await configureCapiForDefault();
     const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
       expect(body.data[0]).toMatchObject({
@@ -310,6 +353,59 @@ describe("persistência e entrega de conversões", () => {
     expect(outbox?.accepted_at).toBeTruthy();
   });
 
+  it("entrega a conversão com a credencial da WABA atribuída, não a do canal padrão", async () => {
+    const { created } = await createLead();
+    const settings = settingsDb(env.DB);
+    await Promise.all([
+      settings.set("capi_enabled", "true"),
+      settings.set("capi_dataset_id", "555555555555555"),
+      settings.set("capi_dataset_verified_waba_id", "22222"),
+    ]);
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT OR IGNORE INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES('waba_22222','22222','meta_credentials')",
+      ),
+      env.DB.prepare(
+        "INSERT OR IGNORE INTO whatsapp_channels(id,account_id,phone_number_id,status,is_default) VALUES('phone_11111','waba_22222','11111','active',0)",
+      ),
+      env.DB.prepare(
+        "INSERT OR IGNORE INTO whatsapp_accounts(id,waba_id,credential_vault_name) VALUES('waba_33333','33333','meta_credentials')",
+      ),
+      env.DB.prepare("UPDATE whatsapp_channels SET is_default=0"),
+      env.DB.prepare(
+        "INSERT INTO whatsapp_channels(id,account_id,phone_number_id,status,is_default) VALUES('phone_33333','waba_33333','33333','active',1) ON CONFLICT(id) DO UPDATE SET is_default=1,status='active'",
+      ),
+    ]);
+    await capiAccountsDb(env.DB).update("waba_22222", {
+      enabled: true,
+      datasetId: "555555555555555",
+      datasetVerifiedAt: new Date().toISOString(),
+    });
+    const fetchMock = vi.fn(async () =>
+      Response.json({ events_received: 1, fbtrace_id: "TRACE_WABA_22222" }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await expect(handleConversionQueueMessage({
+        kind: "conversion_delivery",
+        eventId: String(created.item.id),
+      }, env, 1)).resolves.toEqual({ action: "ack" });
+
+      expect(await env.DB.prepare(
+        "SELECT status,fbtrace_id FROM conversion_outbox WHERE event_id=?1",
+      ).bind(String(created.item.id)).first()).toEqual({
+        status: "accepted",
+        fbtrace_id: "TRACE_WABA_22222",
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM whatsapp_channels WHERE id='phone_33333'"),
+        env.DB.prepare("DELETE FROM whatsapp_accounts WHERE id='waba_33333'"),
+        env.DB.prepare("UPDATE whatsapp_channels SET is_default=1 WHERE id='phone_11111'"),
+      ]);
+    }
+  });
+
   it("expõe somente os três eventos suportados pela API e enfileira após commit", async () => {
     const item = await fixture();
     const settings = settingsDb(env.DB);
@@ -320,6 +416,7 @@ describe("persistência e entrega de conversões", () => {
       settings.set("capi_dataset_id", "555555555555555"),
       settings.set("capi_dataset_verified_waba_id", "22222"),
     ]);
+    await configureCapiForDefault();
     const send = vi.spyOn(env.CAPI_QUEUE, "send");
     try {
       const invalid = await SELF.fetch(
@@ -381,6 +478,20 @@ describe("persistência e entrega de conversões", () => {
       settings.delete("capi_canary_dataset_id"),
       settings.delete("capi_canary_waba_id"),
     ]);
+    const defaultChannel = await whatsappChannelsDb(env.DB).getDefault();
+    if (!defaultChannel) throw new Error("canal padrão ausente");
+    await capiAccountsDb(env.DB).update(defaultChannel.accountId, {
+      enabled: false,
+      datasetId: null,
+      datasetVerifiedAt: null,
+      marketingAccessConfirmed: false,
+      operatingMode: null,
+      ownBusinessDataConfirmed: false,
+      manageEventsAdvancedAccessConfirmed: false,
+      canaryEventId: null,
+      canaryAcceptedAt: null,
+      canaryDatasetId: null,
+    });
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/debug_token")) return Response.json({ data: {

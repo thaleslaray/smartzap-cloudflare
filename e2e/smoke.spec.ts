@@ -104,10 +104,10 @@ test("login → import com consentimento → estimativa/preflight → cancelamen
     page.getByRole("heading", { name: "Agendamento" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Lancar campanha" }).click();
-  // O seed remove o Phone ID: o preflight deve explicar o bloqueio antes de
-  // reivindicar a campanha, criar Workflow ou fazer qualquer chamada à Meta.
+  // O runtime E2E usa uma credencial deliberadamente inválida. O preflight
+  // deve explicar a recusa antes de reivindicar a campanha ou criar Workflow.
   await expect(
-    page.getByText("credenciais Meta não configuradas"),
+    page.getByText("Invalid OAuth access token - Cannot parse access token"),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
@@ -271,7 +271,7 @@ test("campanha usa segmento salvo, busca contatos no servidor e mapeia variávei
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
 
   const segmentName = `Segmento campanha E2E ${Date.now()}`;
   await page.goto("/segments");
@@ -379,7 +379,7 @@ test("campanha orienta contato sem opt-in para Contatos em vez de oferecer corre
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
 
   await page.goto("/campaigns/new");
   await page
@@ -411,7 +411,7 @@ test("detalhe da campanha permite corrigir um contato ignorado sem sair da tela"
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await page.goto("/campaigns/e2e-campaign-correction");
   await expect(
     page.getByRole("heading", { name: "Correção E2E" }),
@@ -445,7 +445,41 @@ test("Inbox exige confirmação explícita antes de enviar rascunho aprovado", a
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
+  await page.route("**/api/conversations/22222222-2222-4222-8222-222222222222/ai", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        enabled: true,
+        global: {
+          enabled: true,
+          configured: true,
+          ready: true,
+          model: "openai/gpt-5.6-luna",
+        },
+        sending: { enabled: true, serviceWindowOpen: true },
+        drafts: [{
+          id: "33333333-3333-4333-8333-333333333333",
+          status: "approved",
+          text_body: "Resposta aprovada para confirmação explícita.",
+          model: "openai/gpt-5.6-luna",
+          prompt_tokens: 10,
+          output_tokens: 8,
+          created_at: "2026-08-28T12:00:00.000Z",
+          reviewed_at: "2026-08-28T12:01:00.000Z",
+          send_id: null,
+          send_status: null,
+          send_message_id: null,
+          send_error_code: null,
+        }],
+      }),
+    });
+  });
   await page.goto("/inbox/22222222-2222-4222-8222-222222222222");
   await page.getByRole("button", { name: "Contexto e memória" }).click();
   await expect(page.getByText("Rascunho aprovado")).toBeVisible();
@@ -475,7 +509,7 @@ test("Inbox mantém filtros, configurações e links de atendentes operacionais"
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await page.goto("/inbox");
 
   await page.getByRole("button", { name: "Filtros", exact: true }).click();
@@ -544,7 +578,7 @@ test("Inbox alterna entre lista e conversa sem exibir dois painéis no mobile", 
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await page.goto("/inbox");
 
   await expect(page.getByRole("complementary", { name: "Configuração inicial" })).toBeHidden();
@@ -672,7 +706,7 @@ for (const { width, height } of responsiveViewports) {
       await page.goto("/login");
       await page.getByLabel("Senha mestra").fill("dev");
       await page.getByRole("button", { name: "Entrar" }).click();
-      await expect(page).toHaveURL(/\/$/);
+      await expect(page).toHaveURL(/\/dashboard$/);
       for (const path of routes) {
         await page.goto(path);
         await expect(page.locator("main")).toBeVisible({ timeout: 15_000 });
@@ -691,7 +725,7 @@ test("wizard de campanha mantém etapas e campos legíveis em largura reduzida",
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await page.goto("/campaigns/new");
 
   await expect(page.getByLabel("Etapas da campanha")).toBeVisible();
@@ -714,7 +748,7 @@ test("Dashboard exibe estados sem dados, erro e recuperação sem depender da ba
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
 
   await page.route("**/api/dashboard", async (route) => {
     await route.fulfill({
@@ -730,7 +764,7 @@ test("Dashboard exibe estados sem dados, erro e recuperação sem depender da ba
       }),
     });
   });
-  await page.goto("/");
+  await page.goto("/dashboard");
   await expect(page.getByText("Nenhuma campanha ainda")).toBeVisible();
   await expect(page.getByText("Enviadas", { exact: true })).toBeVisible();
 
@@ -769,7 +803,7 @@ test("Performance exibe estado sem dados e erro controlado", async ({ page }) =>
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
 
   await page.route("**/api/dashboard/performance**", async (route) => {
     await route.fulfill({
@@ -803,35 +837,60 @@ test("Performance exibe estado sem dados e erro controlado", async ({ page }) =>
   await expect(page.getByRole("alert")).toBeVisible();
 });
 
-test("Central de IA exibe estado pendente quando o provedor global não está pronto", async ({
+test("Central de IA orienta conectar OpenAI quando a chave ainda não existe", async ({
   page,
 }) => {
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
-  await page.route("**/api/settings/health", async (route) => {
+  await expect(page).toHaveURL(/\/dashboard$/);
+  await page.route("**/api/settings/ai-providers", async (route) => {
     await route.fulfill({
       contentType: "application/json",
       body: JSON.stringify({
-        ai: {
-          enabled: false,
-          configured: true,
-          ready: false,
-          model: "@cf/meta/llama-3.2-3b-instruct",
-        },
+        mode: "byok",
+        providers: [{ provider: "openai", configured: false, fingerprint: null, validatedAt: null }],
       }),
     });
   });
+  await page.route("**/api/settings/ai-models", async (route) => route.fulfill({
+    contentType: "application/json",
+    body: JSON.stringify({
+      models: [],
+      selection: { primaryModelKey: null, fallbackModelKey: null },
+      alerts: [],
+      gateway: { id: "smartzap-staging", billingMode: "byok", requiresProviderKeys: true },
+    }),
+  }));
+  await page.route("**/api/settings/health", async (route) => route.fulfill({
+    contentType: "application/json",
+    body: JSON.stringify({
+      knowledge: {
+        searchConfigured: true,
+        searchReady: true,
+        instanceId: "smartzap-knowledge-v2",
+        embeddingModel: "@cf/baai/bge-m3",
+        status: "ready",
+        total: 0,
+        ready: 0,
+        indexing: 0,
+        failed: 0,
+      },
+    }),
+  }));
   await page.goto("/settings/ai");
-  await expect(page.getByText("Pendente", { exact: true })).toBeVisible();
-  await expect(page.getByText("Cloudflare Workers AI", { exact: true })).toBeVisible();
+  await expect(page.getByText("OpenAI não conectada", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText(/Conecte o Codex da assinatura ou adicione uma chave da API OpenAI/),
+  ).toBeVisible();
+  await expect(page.getByText("Adicione um documento para concluir o teste", { exact: true })).toBeVisible();
+  await expect(page.getByText("Cloudflare Workers AI", { exact: true })).toHaveCount(0);
 });
 
 test("diagnóstico Meta não transforma limite temporário em credencial inválida", async ({
   page,
 }) => {
-  await page.route("**/api/settings/health", async (route) => {
+  await page.route("**/api/settings/health**", async (route) => {
     await route.fulfill({
       contentType: "application/json",
       body: JSON.stringify({
@@ -898,7 +957,7 @@ test("Configurações permitem ativar Google Calendar opcionalmente sem expor se
   await page.goto("/settings");
   await expect(page.getByRole("heading", { name: "Google Calendar" })).toBeVisible();
   await expect(page.getByText("Não configurado. Ative apenas se quiser usar agendamento pelo Google.")).toBeVisible();
-  await page.getByRole("button", { name: "Configurar" }).click();
+  await page.getByRole("button", { name: "Configurar", exact: true }).click();
   await expect(page.getByText("Callback autorizado")).toBeVisible();
   await expect(page.getByLabel("Client ID")).toBeVisible();
   await expect(page.getByLabel("Client Secret")).toHaveAttribute("type", "password");
@@ -937,7 +996,7 @@ test("Inbox bloqueia ativação quando a IA global está indisponível", async (
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   const conversationId = "22222222-2222-4222-8222-222222222222";
   await page.route(`**/api/conversations/${conversationId}/ai`, async (route) => {
     await route.fulfill({
@@ -972,7 +1031,7 @@ test("Templates permite selecionar itens e expõe ações em lote reais", async 
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await page.goto("/templates");
 
   const checkbox = page.getByRole("button", {
@@ -1008,7 +1067,7 @@ test("Templates preserva a ação de clonar no layout móvel", async ({ page }) 
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await page.goto("/templates");
   await page.getByLabel("Buscar templates").fill("e2e_marketing_simples");
   await expect(page.getByRole("button", { name: "Clonar" })).toBeVisible();
@@ -1023,7 +1082,7 @@ test("Campanhas permite atribuir pasta e tags em desktop e mobile", async ({
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await page.goto("/campaigns");
   await page.getByRole("searchbox").fill(campaignName);
 
@@ -1074,7 +1133,7 @@ test("Inbox seleciona template, resolve variáveis e exige confirmação de envi
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
   await waitForAuthedAppReady(page);
   await page.goto("/inbox/22222222-2222-4222-8222-222222222222");
   await page.getByLabel("Ações da mensagem").click();
@@ -1147,7 +1206,7 @@ test("todas as rotas estáticas e dinâmicas determinísticas não têm violaç�
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveURL(/\/dashboard$/);
 
   for (const path of [
     ...authenticatedOperationalRoutes,
@@ -1188,45 +1247,13 @@ test("todas as rotas estáticas e dinâmicas determinísticas não têm violaç�
   expect(findings).toEqual([]);
 });
 
-test("configurações mostram IDs salvos como valores, não placeholders", async ({ page }) => {
+test("configurações mostram IDs do canal como valores, não placeholders", async ({ page }) => {
   await page.goto("/login");
   await page.getByLabel("Senha mestra").fill("dev");
   await page.getByRole("button", { name: "Entrar" }).click();
-  await expect(page).toHaveURL(/\/$/);
-  const phoneId = "123456789012345";
-  const wabaId = "987654321098765";
-  const original = await page.evaluate(async () => {
-    const response = await fetch("/api/settings");
-    return (await response.json()) as {
-      whatsapp_phone_id?: string | null;
-      whatsapp_waba_id?: string | null;
-    };
-  });
-
-  try {
-    const updated = await page.evaluate(async (values) => {
-      const response = await fetch("/api/settings", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(values),
-      });
-      return response.status;
-    }, { whatsapp_phone_id: phoneId, whatsapp_waba_id: wabaId });
-    expect(updated).toBe(200);
-
-    await page.goto("/settings");
-    await expect(page.locator("#whatsapp_phone_id")).toHaveValue(phoneId);
-    await expect(page.locator("#whatsapp_waba_id")).toHaveValue(wabaId);
-  } finally {
-    await page.evaluate(async (values) => {
-      await fetch("/api/settings", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(values),
-      });
-    }, {
-      whatsapp_phone_id: original.whatsapp_phone_id ?? "",
-      whatsapp_waba_id: original.whatsapp_waba_id ?? "",
-    });
-  }
+  await expect(page).toHaveURL(/\/dashboard$/);
+  await page.goto("/settings");
+  const channel = page.getByRole("region", { name: "Remetente E2E" });
+  await expect(channel.getByText("Phone ID 1111100000", { exact: false })).toBeVisible();
+  await expect(channel.getByText("WABA 2222200000", { exact: false })).toBeVisible();
 });

@@ -6,14 +6,16 @@ import { parsePage } from "../domain/pagination";
 import {
   AI_PROMPT_VERSION,
   AiDraftError,
-  aiConfiguration,
   generateDraftText,
   generateGroundedText,
 } from "../ai/drafts";
+import { selectedAiExecution } from "../ai/selected-binding";
+import { AiModelSelectionUnavailableError } from "../db/ai-models";
 import { aiUsageLimits } from "../ai/limits";
 import {
   agentKnowledgeDocumentIds,
   extractKnowledgeSources,
+  knowledgeIndexConfig,
   searchKnowledge,
 } from "../knowledge/service";
 import { readJsonBody } from "./body";
@@ -26,7 +28,11 @@ import {
   pilotLimit,
   PilotSafetyError,
 } from "../domain/pilot";
-import { getCredentials } from "../whatsapp/credentials";
+import {
+  getCredentialsForChannelId,
+  getCredentialsForPhoneNumber,
+} from "../whatsapp/credentials";
+import { whatsappChannelsDb } from "../db/whatsapp-channels";
 import { MetaApiRequestError, whatsappClient } from "../whatsapp/client";
 import { settingsDb } from "../db/settings";
 import { recipientAuditKey, resolveContactRecipient } from "../domain/meta-recipient";
@@ -42,11 +48,32 @@ import {
 
 const PAGE_SIZE = 50;
 const IdSchema = z.string().uuid();
+
+async function conversationCredentials(
+  env: Env,
+  channelId: string | null | undefined,
+  phoneNumberId: string | null | undefined,
+) {
+  if (channelId) {
+    const credentials = await getCredentialsForChannelId(env, channelId);
+    return credentials && (!phoneNumberId || credentials.phoneId === phoneNumberId)
+      ? credentials
+      : null;
+  }
+  if (phoneNumberId)
+    return getCredentialsForPhoneNumber(env, phoneNumberId);
+  const active = (await whatsappChannelsDb(env.DB).list())
+    .filter((channel) => channel.status === "active");
+  return active.length === 1
+    ? getCredentialsForChannelId(env, active[0].id)
+    : null;
+}
 const ListQuerySchema = z.object({
   q: z.string().trim().max(200).optional(),
   status: z.enum(["open", "closed"]).optional(),
   mode: z.enum(["human", "bot"]).optional(),
   labelId: z.string().uuid().optional(),
+  channelId: z.string().trim().min(1).max(200).optional(),
 });
 const AiToggleSchema = z.object({ enabled: z.boolean() }).strict();
 const AiGenerateSchema = z.object({ requestKey: z.string().uuid() }).strict();
@@ -258,6 +285,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       status: c.req.query("status") || undefined,
       mode: c.req.query("mode") || undefined,
       labelId: c.req.query("labelId") || undefined,
+      channelId: c.req.query("channelId") || undefined,
     });
     if (!query.success) return c.json({ error: "filtros inválidos" }, 400);
     return c.json(
@@ -299,8 +327,10 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
     if (!messageId || messageId.length > 512)
       return c.json({ error: "mensagem inválida" }, 400);
     const row = await c.env.DB.prepare(
-      `SELECT m.content_json, stored.r2_key, stored.mime_type, stored.byte_size
-       FROM conversation_messages m LEFT JOIN conversation_media stored ON stored.message_id = m.id
+      `SELECT m.content_json, m.phone_number_id, COALESCE(m.channel_id,v.channel_id) AS channel_id,
+              stored.r2_key, stored.mime_type, stored.byte_size
+       FROM conversation_messages m JOIN conversations v ON v.id=m.conversation_id
+       LEFT JOIN conversation_media stored ON stored.message_id = m.id
        WHERE m.id = ?1 AND m.conversation_id = ?2
        AND m.message_type IN ('image','video','audio','document','sticker')`,
     )
@@ -310,6 +340,8 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
         r2_key: string | null;
         mime_type: string | null;
         byte_size: number | null;
+        phone_number_id: string | null;
+        channel_id: string | null;
       }>();
     if (!row?.content_json)
       return c.json({ error: "mídia não encontrada" }, 404);
@@ -336,7 +368,9 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       /* conteúdo inválido é mídia indisponível */
     }
     if (!mediaId) return c.json({ error: "mídia indisponível" }, 404);
-    const credentials = await getCredentials(c.env);
+    const credentials = await conversationCredentials(
+      c.env, row.channel_id, row.phone_number_id,
+    );
     if (!credentials)
       return c.json({ error: "WhatsApp não configurado para mídia" }, 503);
     try {
@@ -522,7 +556,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       return c.json({ error: "template ou variáveis inválidos" }, 400);
 
     const conversation = await c.env.DB.prepare(
-      `SELECT v.id, v.contact_id, v.status, v.ai_enabled,
+      `SELECT v.id, v.contact_id, v.status, v.ai_enabled, v.channel_id,
               c.phone, c.user_id, c.parent_user_id
        FROM conversations v JOIN contacts c ON c.id = v.contact_id
        WHERE v.id = ?1`,
@@ -534,14 +568,31 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       phone: string;
       user_id: string | null;
       parent_user_id: string | null;
+      channel_id: string | null;
     }>();
     if (!conversation) return c.json({ error: "conversa não encontrada" }, 404);
     if (conversation.status !== "open")
       return c.json({ error: "conversa fechada" }, 409);
 
+    const latestInbound = await c.env.DB.prepare(
+      `SELECT id, phone_number_id, channel_id FROM conversation_messages
+       WHERE conversation_id = ?1 AND direction = 'inbound'
+       ORDER BY meta_timestamp DESC, id DESC LIMIT 1`,
+    ).bind(id.data).first<{
+      id: string; phone_number_id: string | null; channel_id: string | null;
+    }>();
+    const credentials = await conversationCredentials(
+      c.env,
+      conversation.channel_id ?? latestInbound?.channel_id,
+      latestInbound?.phone_number_id,
+    );
+    if (!credentials)
+      return c.json({ error: "WhatsApp não configurado para envio" }, 503);
+
     const template = await templatesDb(c.env.DB).get(
       body.data.name,
       body.data.language,
+      credentials.accountId,
     );
     if (!template || template.status.toUpperCase() !== "APPROVED")
       return c.json({ error: "template aprovado não encontrado" }, 409);
@@ -577,19 +628,6 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       );
     }
 
-    const credentials = await getCredentials(c.env);
-    if (!credentials)
-      return c.json({ error: "WhatsApp não configurado para envio" }, 503);
-    const latestInbound = await c.env.DB.prepare(
-      `SELECT id, phone_number_id FROM conversation_messages
-       WHERE conversation_id = ?1 AND direction = 'inbound'
-       ORDER BY meta_timestamp DESC, id DESC LIMIT 1`,
-    ).bind(id.data).first<{ id: string; phone_number_id: string | null }>();
-    if (latestInbound?.phone_number_id && latestInbound.phone_number_id !== credentials.phoneId)
-      return c.json(
-        { error: "número remetente da conversa não corresponde à configuração" },
-        409,
-      );
     try {
       assertPilotInboxRecipient(c.env, conversation.phone);
     } catch (error) {
@@ -661,6 +699,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
         latest_inbound_id: latestInbound?.id ?? null,
         latest_inbound_at: null,
         phone_number_id: credentials.phoneId,
+        channel_id: credentials.channelId ?? conversation.channel_id,
       },
       phoneHash: await sha256(recipientAuditKey(recipient)),
       dailyLimit: pilotLimit(c.env),
@@ -718,7 +757,17 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       ai_enabled?: number;
     } | null;
     if (!conversation) return c.json({ error: "conversa não encontrada" }, 404);
-    const config = aiConfiguration(c.env);
+    const config = await selectedAiExecution(c.env)
+      .then(({ config }) => config)
+      .catch((error: unknown) => {
+        if (!(error instanceof AiModelSelectionUnavailableError)) throw error;
+        return {
+          enabled: c.env.AI_ENABLED === "true",
+          configured: false,
+          ready: false,
+          model: null,
+        };
+      });
     const sendWindow = await conversationsDb(c.env.DB).serviceWindowState(
       id.data,
     );
@@ -746,7 +795,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
     if (!body.success) return c.json({ error: "payload inválido" }, 400);
     if (!(await conversationsDb(c.env.DB).get(id.data)))
       return c.json({ error: "conversa não encontrada" }, 404);
-    if (body.data.enabled && !aiConfiguration(c.env).ready)
+    if (body.data.enabled && !(await selectedAiExecution(c.env)).config.ready)
       return c.json(
         {
           error:
@@ -777,7 +826,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
       ai_agent_handoff_instructions?: string | null;
     } | null;
     if (!conversation) return c.json({ error: "conversa não encontrada" }, 404);
-    const config = aiConfiguration(c.env);
+    const { config, ai: selectedAi } = await selectedAiExecution(c.env);
     if (!config.ready) return c.json({ error: "IA indisponível" }, 503);
     if (conversation.ai_enabled !== 1)
       return c.json({ error: "IA não ativada para esta conversa" }, 409);
@@ -865,8 +914,9 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
         context.messages
           .filter((message) => message.direction === "inbound")
           .at(-1)?.text ?? "";
+      const indexConfig = knowledgeIndexConfig(c.env);
       const documentIds = conversation.ai_agent_id
-        ? await agentKnowledgeDocumentIds(c.env.DB, conversation.ai_agent_id)
+        ? await agentKnowledgeDocumentIds(c.env.DB, conversation.ai_agent_id, indexConfig)
         : [];
       const sources = documentIds.length
         ? extractKnowledgeSources(
@@ -875,15 +925,18 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
               maxResults: conversation.ai_agent_rag_max_results ?? 5,
               scoreThreshold:
                 conversation.ai_agent_rag_similarity_threshold ?? 0.5,
+              indexConfig,
             }).catch(() => null),
           ).slice(0, conversation.ai_agent_rag_max_results ?? 5)
         : [];
       const generated = sources.length
-        ? await generateGroundedText(c.env.AI, config, enriched, sources, {
+        ? await generateGroundedText(selectedAi, config, enriched, sources, {
             trustedInstructions,
+            idempotencyKey: body.data.requestKey,
           })
-        : await generateDraftText(c.env.AI, config, enriched, {
+        : await generateDraftText(selectedAi, config, enriched, {
             trustedInstructions,
+            idempotencyKey: body.data.requestKey,
           });
       const draft = await db.completeAiDraft(pending.draft.id, {
         text: generated.text,
@@ -895,17 +948,34 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
     } catch (error) {
       const code =
         error instanceof AiDraftError ? error.code : "provider_error";
-      await db.failAiDraft(pending.draft.id, code);
+      const operationalFailure = error instanceof AiDraftError
+        ? error.operationalFailure
+        : null;
+      const persistedCode = operationalFailure
+        ? operationalFailure
+        : code;
+      await db.failAiDraft(pending.draft.id, persistedCode);
       console.error(
         JSON.stringify({
           level: "error",
           event: "ai_draft_failed",
-          code,
+          code: persistedCode,
           conversationId: id.data,
           draftId: pending.draft.id,
         }),
       );
-      return c.json({ error: "não foi possível gerar o rascunho de IA" }, 503);
+      const guidance = operationalFailure === "quota"
+        ? "A conta OpenAI está sem saldo ou atingiu a cota. Adicione saldo ou aumente o limite e tente novamente."
+        : operationalFailure === "authentication"
+          ? "A chave OpenAI foi recusada. Substitua e teste a chave na Central de IA."
+          : operationalFailure === "permission"
+            ? "A chave OpenAI não tem permissão para este modelo. Revise o projeto e as permissões da chave."
+            : operationalFailure === "rate_limit"
+              ? "A OpenAI limitou temporariamente as chamadas. Aguarde alguns segundos e tente novamente."
+              : operationalFailure === "ai_search_unavailable"
+                ? "A base de conhecimento está temporariamente indisponível. Tente novamente em instantes."
+                : "Não foi possível gerar o rascunho de IA. Tente novamente em instantes.";
+      return c.json({ error: guidance, errorCode: persistedCode }, 503);
     }
   })
   .patch("/:id/ai/drafts/:draftId", async (c) => {
@@ -932,7 +1002,7 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
     const id = IdSchema.safeParse(c.req.param("id"));
     if (!id.success) return c.json({ error: "identificador inválido" }, 400);
     const conversation = await conversationsDb(c.env.DB).get(id.data) as {
-      status: string; phone: string;
+      status: string; phone: string; channel_id: string | null;
     } | null;
     if (!conversation) return c.json({ error: "conversa não encontrada" }, 404);
     if (conversation.status !== "open") return c.json({ error: "conversa fechada" }, 409);
@@ -949,18 +1019,22 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
     const bytes = await file.arrayBuffer();
     if (!matchesMediaSignature(mimeType, new Uint8Array(bytes)))
       return c.json({ error: "conteúdo do arquivo não corresponde ao tipo declarado" }, 415);
-    const credentials = await getCredentials(c.env);
-    if (!credentials) return c.json({ error: "WhatsApp não configurado para envio" }, 503);
     const inbound = await c.env.DB.prepare(
-      `SELECT phone_number_id, meta_timestamp FROM conversation_messages
+      `SELECT phone_number_id, channel_id, meta_timestamp FROM conversation_messages
        WHERE conversation_id = ?1 AND direction = 'inbound'
        ORDER BY meta_timestamp DESC, id DESC LIMIT 1`,
-    ).bind(id.data).first<{ phone_number_id: string | null; meta_timestamp: number }>();
+    ).bind(id.data).first<{
+      phone_number_id: string | null; channel_id: string | null; meta_timestamp: number;
+    }>();
     const now = Math.floor(Date.now() / 1000);
     if (!inbound || inbound.meta_timestamp > now + 300 || inbound.meta_timestamp < now - 24 * 60 * 60)
       return c.json({ error: "janela de atendimento de 24 horas encerrada" }, 409);
-    if (!inbound.phone_number_id || inbound.phone_number_id !== credentials.phoneId)
-      return c.json({ error: "número remetente da conversa não corresponde à configuração" }, 409);
+    const credentials = await conversationCredentials(
+      c.env,
+      conversation.channel_id ?? inbound.channel_id,
+      inbound.phone_number_id,
+    );
+    if (!credentials) return c.json({ error: "WhatsApp não configurado para envio" }, 503);
     try { assertPilotInboxRecipient(c.env, conversation.phone); }
     catch (error) {
       if (error instanceof PilotSafetyError) return c.json({ error: error.message }, error.status);
@@ -1043,19 +1117,11 @@ export const conversationsRoutes = new Hono<{ Bindings: Env }>()
         409,
       );
 
-    const credentials = await getCredentials(c.env);
+    const credentials = await conversationCredentials(
+      c.env, candidate.channel_id, candidate.phone_number_id,
+    );
     if (!credentials)
       return c.json({ error: "WhatsApp não configurado para envio" }, 503);
-    if (
-      !candidate.phone_number_id ||
-      candidate.phone_number_id !== credentials.phoneId
-    )
-      return c.json(
-        {
-          error: "número remetente da conversa não corresponde à configuração",
-        },
-        409,
-      );
     try {
       assertPilotInboxRecipient(c.env, candidate.phone);
     } catch (error) {

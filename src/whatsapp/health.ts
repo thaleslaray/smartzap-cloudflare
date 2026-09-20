@@ -1,5 +1,6 @@
 import { whatsappClient, MetaApiRequestError, type MetaOperationalHealth } from './client'
 import type { Credentials } from './credentials'
+import { SMARTZAP_COEXISTENCE_WEBHOOK_FIELDS } from './flows'
 
 export type MetaProbe = {
   ok: boolean
@@ -65,6 +66,17 @@ export async function probeMeta(creds: Credentials): Promise<MetaProbe> {
     if (!health.appWebhookActive || !health.appWebhookMessagesSubscribed) {
       return completedProbe(health, 'O app não possui assinatura ativa do campo messages.')
     }
+    if (creds.connectionMode === 'coexistence') {
+      const missingFields = SMARTZAP_COEXISTENCE_WEBHOOK_FIELDS.filter(
+        (field) => !health.appWebhookFields.includes(field),
+      )
+      if (missingFields.length) {
+        return completedProbe(
+          health,
+          `O app não possui os eventos obrigatórios da Coexistência: ${missingFields.join(', ')}.`,
+        )
+      }
+    }
     if (health.phoneStatus !== 'CONNECTED') {
       return completedProbe(health, 'Número Meta não está CONNECTED.')
     }
@@ -86,7 +98,9 @@ export async function probeMeta(creds: Credentials): Promise<MetaProbe> {
     if (!health.webhookSubscribed) {
       return completedProbe(health, 'O app configurado não está inscrito nos webhooks desta WABA.')
     }
-    if (!health.webhookCallbackMatches) {
+    // O override do telefone tem precedência sobre o callback da WABA.
+    // Preservar callbacks compartilhados quando este telefone já está isolado.
+    if (!health.webhookCallbackMatches && health.phoneWebhookCallbackUrl !== creds.callbackUrl) {
       return completedProbe(health, 'Override de callback da WABA não aponta para o Worker esperado.')
     }
     return completedProbe(health, null)

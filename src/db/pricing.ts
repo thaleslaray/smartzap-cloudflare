@@ -1,6 +1,6 @@
-import type { PricingRateCard } from "../domain/pricing";
+import { billingMonthBounds, type PricingRateCard } from "../domain/pricing";
 import type { PricingAnalyticsPoint } from "../whatsapp/pricing-analytics";
-import { settingsDb } from "./settings";
+import { whatsappChannelsDb } from "./whatsapp-channels";
 
 type RateCardRow = {
   id: string;
@@ -211,6 +211,15 @@ export function pricingDb(db: D1Database) {
       raw: unknown;
     }): Promise<number> {
       if (!input.points.length) return 0;
+      const channels = await whatsappChannelsDb(db).listByWabaId(input.wabaId);
+      const channelByDisplayPhone = new Map(
+        channels
+          .filter((channel) => channel.displayPhoneNumber)
+          .map((channel) => [channel.displayPhoneNumber!.replace(/\D/g, ""), channel.id]),
+      );
+      const channelByPhoneNumberId = new Map(
+        channels.map((channel) => [channel.phoneNumberId, channel.id]),
+      );
       let changed = 0;
       for (let offset = 0; offset < input.points.length; offset += 50) {
         const chunk = input.points.slice(offset, offset + 50);
@@ -219,23 +228,28 @@ export function pricingDb(db: D1Database) {
           granularity: input.granularity,
           point,
         })));
-        const results = await db.batch(chunk.map((point, index) =>
-          db.prepare(
+        const results = await db.batch(chunk.map((point, index) => {
+          const phone = point.phoneNumber?.replace(/\D/g, "") ?? null;
+          const channelId = phone
+            ? channelByDisplayPhone.get(phone) ?? channelByPhoneNumberId.get(phone) ?? null
+            : null;
+          return db.prepare(
             `INSERT INTO pricing_analytics_points
              (id,point_key,waba_id,period_start,period_end,granularity,country,pricing_category,
-              pricing_type,tier,phone_number_id,volume,cost,currency,raw_json)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+              pricing_type,tier,phone_number_id,volume,cost,currency,raw_json,channel_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(point_key) DO UPDATE SET
                volume=excluded.volume,cost=excluded.cost,currency=excluded.currency,
-               raw_json=excluded.raw_json,fetched_at=datetime('now')`,
+               raw_json=excluded.raw_json,channel_id=excluded.channel_id,fetched_at=datetime('now')`,
           ).bind(
             crypto.randomUUID(), keys[index], input.wabaId, point.start, point.end,
             input.granularity, point.country ?? null, point.pricingCategory ?? null,
             point.pricingType ?? null, point.tier ?? null, point.phoneNumber ?? null,
             point.volume ?? null, point.cost ?? null, input.currency,
             JSON.stringify({ point, source: "pricing_analytics" }),
-          ),
-        ));
+            channelId,
+          );
+        }));
         changed += results.reduce((sum, result) => sum + (result.meta.changes ?? 0), 0);
       }
       return changed;
@@ -286,17 +300,50 @@ export function pricingDb(db: D1Database) {
       ).run();
     },
 
-    async monthlyVolumeByMarket(start: number, end: number): Promise<Record<string, number>> {
-      const rows = (
-        await db.prepare(
+    async monthlyVolumeByMarket(input: {
+      accountId: string;
+      category: string;
+      at: Date;
+    }): Promise<Record<string, number> | null> {
+      const account = await db.prepare(
+        `SELECT business_portfolio_id
+         FROM whatsapp_accounts WHERE id=?1`,
+      ).bind(input.accountId).first<{ business_portfolio_id: string | null }>();
+      if (!account?.business_portfolio_id) return null;
+      const accounts = (await db.prepare(
+        `SELECT waba_id,billing_timezone FROM whatsapp_accounts
+         WHERE business_portfolio_id=?1 ORDER BY waba_id`,
+      ).bind(account.business_portfolio_id).all<{
+        waba_id: string;
+        billing_timezone: string | null;
+      }>()).results;
+      if (!accounts.length || accounts.some((item) => !item.billing_timezone)) return null;
+
+      const totals: Record<string, number> = {};
+      for (const item of accounts) {
+        const bounds = billingMonthBounds(input.at, item.billing_timezone!);
+        const rows = (await db.prepare(
           `SELECT country,SUM(COALESCE(volume,0)) volume
            FROM pricing_analytics_points
-           WHERE period_start>=?1 AND period_end<=?2
+           WHERE waba_id=?1 AND period_start>=?2 AND period_end<=?3
              AND granularity='DAILY' AND pricing_type='REGULAR'
+             AND pricing_category=?4
            GROUP BY country`,
-        ).bind(start, end).all<{ country: string | null; volume: number }>()
-      ).results;
-      return Object.fromEntries(rows.filter((row) => row.country).map((row) => [row.country!, row.volume]));
+        ).bind(
+          item.waba_id,
+          bounds.startTimestamp,
+          bounds.endTimestamp,
+          input.category.toUpperCase(),
+        ).all<{ country: string | null; volume: number }>()).results;
+        // Sem ponto mensal para uma das WABAs conhecidas, zero e ausência de
+        // coleta são indistinguíveis. Não promovemos essa lacuna a tier exato.
+        if (!rows.length) return null;
+        for (const row of rows) {
+          if (!row.country) continue;
+          totals[row.country] = (totals[row.country] ?? 0) + Number(row.volume ?? 0);
+        }
+      }
+      return Object.keys(totals).length ? totals : null;
     },
 
     async latestConfirmedCampaignCost(campaignId: string) {
@@ -336,8 +383,12 @@ export function pricingDb(db: D1Database) {
       campaignId: string,
     ): Promise<"reconciled" | "not_ready" | "ambiguous"> {
       const campaign = await db.prepare(
-        "SELECT created_at FROM campaigns WHERE id=?1",
-      ).bind(campaignId).first<{ created_at: string }>();
+        `SELECT c.created_at,c.channel_id,a.waba_id
+         FROM campaigns c
+         LEFT JOIN whatsapp_channels ch ON ch.id=c.channel_id
+         LEFT JOIN whatsapp_accounts a ON a.id=ch.account_id
+         WHERE c.id=?1`,
+      ).bind(campaignId).first<{ created_at: string; channel_id: string | null; waba_id: string | null }>();
       if (!campaign) return "not_ready";
 
       const pending = (
@@ -369,17 +420,17 @@ export function pricingDb(db: D1Database) {
       const createdAt = Date.parse(`${campaign.created_at.replace(" ", "T")}Z`);
       if (!Number.isFinite(createdAt)) return "not_ready";
       const campaignTimestamp = Math.floor(createdAt / 1_000);
-      const wabaId = await settingsDb(db).get("whatsapp_waba_id");
+      if (!campaign.channel_id || !campaign.waba_id) return "not_ready";
       const analytics = (
         await db.prepare(
           `SELECT granularity,period_start,period_end,country,pricing_category,pricing_type,
                   volume,cost,currency
            FROM pricing_analytics_points
-           WHERE (?1 IS NULL OR waba_id=?1)
-             AND country=?2 AND UPPER(pricing_category)=?3
-             AND UPPER(pricing_type)=?4 AND cost IS NOT NULL
-             AND period_start <= ?5 AND period_end > ?5`,
-        ).bind(wabaId ?? null, country, category, pricingType, campaignTimestamp)
+           WHERE waba_id=?1 AND channel_id=?2
+             AND country=?3 AND UPPER(pricing_category)=?4
+             AND UPPER(pricing_type)=?5 AND cost IS NOT NULL
+             AND period_start <= ?6 AND period_end > ?6`,
+        ).bind(campaign.waba_id, campaign.channel_id, country, category, pricingType, campaignTimestamp)
           .all<{
             granularity: string;
             period_start: number;

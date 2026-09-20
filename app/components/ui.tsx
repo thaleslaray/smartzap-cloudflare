@@ -9,11 +9,11 @@ import { X, Zap } from 'lucide-react'
 export const focusRing =
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#96f6bc] focus-visible:ring-offset-2 focus-visible:ring-offset-[#090d0b]'
 
-// Marca original: gradiente emerald, raio 12px e raio branco preenchido.
+// Marca compacta: superfície sólida, raio 12px e raio branco preenchido.
 export function Logo({ size = 30 }: { size?: number }) {
   return (
     <div
-      className="flex shrink-0 items-center justify-center rounded-xl border border-white/10 bg-gradient-to-br from-primary-600 to-primary-800 shadow-lg shadow-primary-900/20"
+      className="smartzap-logo flex shrink-0 items-center justify-center rounded-xl border border-white/10 bg-primary-700"
       style={{ width: size, height: size }}
       role="img"
       aria-label="Logo SmartZap"
@@ -25,9 +25,9 @@ export function Logo({ size = 30 }: { size?: number }) {
 
 // Botões — primário emerald (texto verde-escuro), secundário zinc, perigo vermelho.
 // Todos com estado hover, disabled e anel de foco visível.
-const btnBase = `inline-flex min-h-11 items-center justify-center gap-2 rounded-full text-sm transition-all duration-200 active:translate-y-px disabled:opacity-40 disabled:pointer-events-none ${focusRing}`
+const btnBase = `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl text-sm transition-[transform,background-color,border-color,color,opacity] duration-150 ease-out active:scale-[0.96] disabled:opacity-40 disabled:pointer-events-none ${focusRing}`
 export const btnPrimary =
-  `${btnBase} legacy-primary-action h-11 rounded-lg border px-4 font-semibold`
+  `${btnBase} premium-primary h-11 border px-4 font-semibold`
 export const btnSecondary =
   `${btnBase} border border-white/[0.09] bg-white/[0.045] px-4 py-2 font-medium text-[#c8d1cb] hover:border-white/20 hover:bg-white/[0.08] hover:text-white`
 export const btnDanger =
@@ -36,7 +36,7 @@ const VARIANTS = { primary: btnPrimary, secondary: btnSecondary, danger: btnDang
 
 // Input — estados default, focus (borda + anel), disabled e erro (aria-invalid).
 export const inputClass =
-  `w-full min-h-11 rounded-[14px] border border-white/10 bg-[#111413] px-3.5 py-2.5 text-sm text-[#e7eee9] outline-none transition-all placeholder:text-[#68736d] focus:border-[#96f6bc] focus:bg-[#151a17] disabled:cursor-not-allowed disabled:opacity-50 aria-[invalid=true]:border-status-failed ${focusRing}`
+  `w-full min-h-11 rounded-xl border border-white/10 bg-[#111413] px-3.5 py-2.5 text-sm text-[#e7eee9] outline-none transition-[border-color,background-color,box-shadow] duration-150 ease-out placeholder:text-[#68736d] focus:border-[#96f6bc] focus:bg-[#151a17] disabled:cursor-not-allowed disabled:opacity-50 aria-[invalid=true]:border-status-failed ${focusRing}`
 
 // Spinner de carregamento (herda a cor do texto do botão).
 export function Spinner({ className = '' }: { className?: string }) {
@@ -201,7 +201,7 @@ export function Button({
 // todos os painéis, tabelas e filtros migrados.
 export function Card({ children, className = '', ...rest }: HTMLAttributes<HTMLDivElement>) {
   return (
-    <div {...rest} className={`premium-card min-w-0 max-w-full rounded-[22px] border border-[var(--ds-border-default)] bg-[var(--ds-bg-elevated)] transition-all duration-200 ${className}`}>
+    <div {...rest} className={`premium-card min-w-0 max-w-full rounded-2xl border border-[var(--ds-border-default)] bg-[var(--ds-bg-elevated)] transition-[border-color,background-color,box-shadow] duration-150 ease-out ${className}`}>
       {children}
     </div>
   )
@@ -219,7 +219,7 @@ export function StatCard({
     : hintTone === 'failed' ? 'text-status-failed'
     : 'text-zinc-500'
   return (
-    <div className="premium-card rounded-[22px] border border-white/10 bg-[#111413] px-5 py-[18px] shadow-[0_14px_34px_rgba(0,0,0,0.18)]">
+    <div className="premium-card rounded-2xl border border-white/10 bg-[#111413] px-5 py-[18px]">
       <p className="text-xs uppercase tracking-[0.12em] text-zinc-500">{label}</p>
       <p className="mt-3 text-metric font-semibold leading-none tracking-[-0.03em]">{value}</p>
       {hint != null && <p className={`mt-1.5 text-xs ${tone}`}>{hint}</p>}
