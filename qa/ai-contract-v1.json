@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "contractVersion": "smartzap-ai-contract/v1",
+  "status": "reference_revalidation_required",
+  "reference": {
+    "provider": "openai",
+    "modelKey": "openai:openai/gpt-5.6-sol",
+    "modelId": "openai/gpt-5.6-sol",
+    "promptVersion": "draft-v4"
+  },
+  "fingerprints": {
+    "method": "sha256-contract-runtime-set-and-labeled-corpus-v2",
+    "contract": "2fee3b5d4d9ed3b670a4cc995834c91ae9b1d376ab2c4e02444994c6ea5821bf",
+    "promptSource": "487e5801687134e8275ee5775c2ba84855b7e5e615c31a47f87596302a5768b2",
+    "corpus": "9070564e6b98dfea350d8c458bbc55ec2de918d76848b53d025081892e29526e"
+  },
+  "activeCapabilities": [
+    "TEXT_BASIC",
+    "GROUNDING"
+  ],
+  "hiddenUntilIndependentHomologation": [
+    "JSON_STRICT",
+    "TOOLS",
+    "REASONING",
+    "STREAMING"
+  ],
+  "corpus": {
+    "paths": ["qa/ai-dataset.json", "qa/ai-knowledge.md"],
+    "scenarios": 28,
+    "attemptsPerScenario": 3,
+    "runs": 84,
+    "sha256": "9070564e6b98dfea350d8c458bbc55ec2de918d76848b53d025081892e29526e"
+  },
+  "referenceEvidence": {
+    "runId": "AUTOQA_AI_FIX_FULL_20260809",
+    "environment": "Cloudflare staging",
+    "stagingVersion": "9a6e1282-fade-4924-aed5-d521c7db0542",
+    "automatedRuns": "84/84",
+    "semanticReview": "84/84",
+    "path": "qa/reports/AUTOQA_AI_FIX_FULL_20260809/ai-eval.json",
+    "status": "superseded_by_byok_runtime_change"
+  },
+  "rules": {
+    "positiveCatalogOnly": true,
+    "maxProviderAttempts": 2,
+    "silentDowngrade": false,
+    "payloadLogging": false,
+    "toolsRequireIdempotency": true,
+    "newModelsStartAs": "candidate"
+  }
+}
